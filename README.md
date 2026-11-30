@@ -1,10 +1,10 @@
 # Bilješke (Notes-app)
 
-Private notes app for personal, day-to-day use. Version **1.5.0**.
+Private notes app for personal, day-to-day use. Version **1.6.0**.
 
 Live: https://horvatm123.github.io/Notes-app/
 
-It is an installable web app (PWA). All notes are stored only on the device, in the browser's database (IndexedDB). Nothing is sent to a server; this repository contains only the app code.
+It is an installable web app (PWA). Notes are stored on the device, in the browser's database (IndexedDB). Optionally they are synced through the user's own **OneDrive** (see below); there is no other server, this repository contains only the app code.
 
 ## Install on a phone
 - **Android (Chrome):** open the link → ⋮ → *Install app* / *Add to home screen*
@@ -15,22 +15,46 @@ It is an installable web app (PWA). All notes are stored only on the device, in 
 - **Search** ignores diacritics and forgives typos (`promijena` finds `promjena`)
 - **Folders** with bright colors; ⋮ inside a folder: edit name/color, lock with the PIN, export the folder, delete (also from ☰ → pencil). A locked folder needs the PIN to open, its notes are encrypted and hidden from *Sve* and search
 - **Editor:** blue back and *Spremi* (save and close) buttons, formatting tools behind the pencil button, autosave
+- **Lists:** dots, numbers, dashes, arrows and checklists; sub-lists (Tab / Shift+Tab or the indent buttons in the list panel; markers change per level: • ◦ ▪, 1. a. i.); Backspace at the start of an item removes its marker; typing `- `, `* `, `1. `, `-> ` or `[] ` at the start of a line starts a list
+- **Pinned notes:** ⋮ → *Prikvači na vrh* keeps a note at the top of its folder (pushpin in front of the title); also for several selected notes
 - **Select notes:** long press on a note starts the selection (tap to add more, *Odaberi sve*); ⋮ deletes, moves, exports or locks all selected notes
 - **Deleting a folder** deletes the notes in it too (after a confirmation; a locked folder needs the PIN)
-- **Note menu (⋮):** move to a folder or a new folder, share, copy text, lock / unlock, delete
+- **Note menu (⋮):** pin / unpin, move to a folder or a new folder, share, copy text, lock / unlock, delete
 - **Cards** show the date and time the note was created; the last edited note is on top
 - **Settings (☰ → Postavke):** theme (system/light/dark), accent color, font (DM Sans, Source Serif 4, system), text size
 - **Locked notes:** 6-digit PIN; AES-256-GCM, key from the PIN with PBKDF2 (600 000 rounds). Titles stay visible. A forgotten PIN cannot be recovered.
 - **Backup:** ☰ → *Izvezi kopiju*: to Google Drive (share sheet) or to the device, optionally encrypted with the PIN. *Uvezi* merges it back (newer version of a note wins)
 - **Import from other apps:** Google Keep (Takeout `.zip` or `.json`), `.txt`/`.md` files, and *Share → Bilješke* from any app (share target)
+- **OneDrive sync (☰ → OneDrive):** notes and folders are kept the same on all devices through the folder `Apps/Bilješke` in your OneDrive; works offline and catches up later; if the same note was changed on two devices, the newer edit wins; locked notes stay encrypted on OneDrive (all devices take over the same PIN)
 - Works offline, animations respect the system "reduce motion" setting, updates itself when a new version is published
+
+## OneDrive sync
+
+### How it works
+- Sign-in: Microsoft identity platform, OAuth 2.0 authorization code flow with PKCE, directly from the browser (no server, no secret). Permission: `Files.ReadWrite` (+ `offline_access`, `openid`, `profile`).
+- On OneDrive: `Apps/Bilješke/index.json` (all notes/folders with a revision code; deleted ones are kept for 60 days so deletes reach every device), `notes/<id>.json`, `folders/<id>.json`.
+- A sync runs a few seconds after every change, when the app is opened or comes back to the screen, and every minute while it is open (then it first only checks whether `index.json` changed). `index.json` is written with `If-Match`, so two devices syncing at the same time cannot overwrite each other.
+- Microsoft limits the sign-in of a browser app to 24 hours. After that the app renews it with a quick trip to the Microsoft page (no typing while you are still signed in there); if that is not possible, ☰ → OneDrive shows *Prijavi se ponovno*.
+
+### One-time setup: app registration (Microsoft Entra)
+The app needs an *Application (client) ID*. Microsoft only allows registrations inside a directory (tenant), so use one of:
+a school/work Microsoft 365 account that is allowed to register apps, or a personal account with a free Azure/Entra directory.
+
+1. Open https://entra.microsoft.com → **App registrations** → **New registration**
+2. Name: `Bilješke`; Supported account types: **Accounts in any organizational directory and personal Microsoft accounts**
+3. Redirect URI: platform **Single-page application (SPA)**, URI `https://horvatm123.github.io/Notes-app/`
+   (for testing on a computer also add `http://localhost:8000/` under *Authentication*)
+4. **Register**, then copy **Application (client) ID**
+5. In the app: ☰ → OneDrive → paste the ID → *Poveži OneDrive*. (Once the ID is put into `OD_CLIENT_ID` in `app.js`, this step disappears.)
+
+A personal OneDrive is the simplest. A school/work account also works if its organization allows users to consent to `Files.ReadWrite`.
 
 ## Files
 | File | Purpose |
 |---|---|
 | `index.html` | markup |
 | `style.css` | look, themes, animations |
-| `app.js` | logic: database, list, search, editor, locking, settings, backup, import |
+| `app.js` | logic: database, list, search, editor, lists, locking, settings, backup, import, OneDrive sync |
 | `sw.js` | service worker (offline cache, updates) |
 | `manifest.webmanifest`, `icons/` | install info, share target |
 | `fonts/` | DM Sans and Source Serif 4 (SIL Open Font License, see `fonts/OFL-*.txt`) |

@@ -31,7 +31,7 @@ const STYLE_VALUES = {
   'data-u': new Set(UL_COLORS.map(c => c[0])),
   'data-fs': new Set(['s', 'l', 'xl']),
 };
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const MAX_IMG = 1280;          // longest image side in px after resizing
 const SAVE_DELAY = 500;        // ms of inactivity before autosave
 const KDF_ITERATIONS = 600000; // PBKDF2 rounds: makes PIN guessing slow
@@ -73,6 +73,12 @@ const ICONS = {
   cloud: '<path d="M7 18.5h10.5a4 4 0 0 0 .4-8 6 6 0 0 0-11.5 1.6A3.3 3.3 0 0 0 7 18.5z"/>',
   apps: '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><path d="M16.5 13.5v6M13.5 16.5h6"/>',
   phone: '<rect x="6.5" y="3" width="11" height="18" rx="2.5"/><path d="M10.5 18h3"/>',
+  indent: '<path d="M4 5.5h16M11 10h9M11 14h9M4 18.5h16M4 9l3.5 3L4 15"/>',
+  outdent: '<path d="M4 5.5h16M11 10h9M11 14h9M4 18.5h16M7.5 9L4 12l3.5 3"/>',
+  // pushpin (same shape as the Lucide "pin" icon)
+  pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+  unpin: '<path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="M2 2l20 20"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/>',
+  sync: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 20v-4h-4"/>',
   palette: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.8-.8 1.8-1.7 0-1.3-1.2-1.5-1.2-2.6 0-.9.7-1.4 1.6-1.4h2.1a4.2 4.2 0 0 0 4.2-4.2C20.5 6.5 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11" r="1.1" fill="currentColor" stroke="none"/><circle cx="10.5" cy="7.5" r="1.1" fill="currentColor" stroke="none"/><circle cx="15" cy="7.8" r="1.1" fill="currentColor" stroke="none"/>',
 };
 const icon = name =>
@@ -158,8 +164,9 @@ const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); 
 const store = (s, mode) => db.transaction(s, mode).objectStore(s);
 const getAll = s => req(store(s, 'readonly').getAll());
 const getOne = (s, id) => req(store(s, 'readonly').get(id));
-const put = (s, o) => req(store(s, 'readwrite').put(o));
-const del = (s, id) => req(store(s, 'readwrite').delete(id));
+// every change on this device is also sent to OneDrive a few seconds later (if connected)
+const put = (s, o) => req(store(s, 'readwrite').put(o)).then(r => (odSoon(), r));
+const del = (s, id) => req(store(s, 'readwrite').delete(id)).then(r => (odSoon(), r));
 
 async function updateNote(id, patch) {
   const n = await getOne('notes', id);
@@ -756,7 +763,8 @@ async function render() {
   } else {
     if (filter === 'home') notes = notes.filter(n => !n.folderId);
     else if (filter !== 'all') notes = notes.filter(n => n.folderId === filter);
-    notes.sort((a, b) => b.updated - a.updated);   // last edited on top
+    // pinned notes first, then the last edited on top
+    notes.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || b.updated - a.updated);
   }
 
   visibleNotes = notes;
@@ -784,6 +792,14 @@ async function render() {
     }
     list.append(card);
   });
+}
+
+// small pushpin in front of the title of a pinned note
+function pinMark() {
+  const s = el('span', 'pin-mark');
+  s.innerHTML = icon('pin');
+  s.setAttribute('aria-label', 'Prikvačeno');
+  return s;
 }
 
 function moreButton(n) {
@@ -818,6 +834,7 @@ function noteCard(n) {
     card.style.setProperty('--fc', fcol(f.color));
   }
   if (selected.has(n.id)) card.classList.add('sel');
+  if (n.pinned) card.classList.add('pinned');
   const check = el('span', 'sel-check');
   check.innerHTML = icon('check');
   card.append(check);
@@ -827,7 +844,9 @@ function noteCard(n) {
 
 function listCard(n, showFolder) {
   const [card, f] = noteCard(n);
-  card.append(el('b', null, n.title || 'Bez naslova'));
+  const t = el('b', null, n.title || 'Bez naslova');
+  if (n.pinned) t.prepend(pinMark());
+  card.append(t);
   if (n.locked) {
     const p = el('div', 'preview locked');
     p.innerHTML = icon('lock');
@@ -886,7 +905,9 @@ function gridCard(n, showFolder) {
     th._note = n;
     thumbObserver.observe(th);
   }
-  card.append(th, el('div', 'name', n.title || 'Bez naslova'), metaLine(n, f, showFolder, true), moreButton(n));
+  const name = el('div', 'name', n.title || 'Bez naslova');
+  if (n.pinned) name.prepend(pinMark());
+  card.append(th, name, metaLine(n, f, showFolder, true), moreButton(n));
   return card;
 }
 
@@ -943,7 +964,9 @@ async function openSelectionMenu() {
   const list = (await Promise.all([...selected].map(id => getOne('notes', id)))).filter(Boolean);
   showSheet(sh => {
     sh.append(sheetTitle('Odabrano: ' + notesCount(list.length)));
+    const allPinned = list.every(n => n.pinned);
     const items = [
+      { icon: allPinned ? 'unpin' : 'pin', label: allPinned ? 'Otkvači' : 'Prikvači na vrh', onClick: () => pinNotes(list, !allPinned, exitSelection) },
       { icon: 'folder', label: 'Premjesti u mapu', onClick: () => openMoveSheet(list, exitSelection) },
       { icon: 'download', label: 'Izvezi', onClick: () => openExportSheet({ ids: new Set(list.map(n => n.id)), done: exitSelection }) },
     ];
@@ -951,6 +974,34 @@ async function openSelectionMenu() {
     items.push({ icon: 'trash', label: 'Obriši', danger: true, onClick: () => deleteNotes(list) });
     sh.append(menuList(items));
   });
+}
+
+/* ---------------- Pinned notes (v1.6.0) ----------------
+   A pinned note stays at the top of its folder (and of "Bilješke" / "Sve"), above the others.
+   Pinning does not change "last edited", so the order inside the pinned group stays natural. */
+
+async function pinNotes(list, on, done) {
+  await closeSheet();
+  const records = [];
+  for (const n of list) {
+    const fresh = await getOne('notes', n.id);
+    if (!fresh || !!fresh.pinned === on) continue;
+    const r = { ...fresh };
+    if (on) r.pinned = true; else delete r.pinned;
+    records.push(r);
+  }
+  await runTransaction(['notes'], t => { for (const r of records) t.objectStore('notes').put(r); });
+  await done?.();
+  toast(on ? (list.length > 1 ? 'Prikvačeno: ' + notesCount(list.length) : 'Prikvačeno na vrh')
+    : (list.length > 1 ? 'Otkvačeno: ' + notesCount(list.length) : 'Otkvačeno'));
+  await render();
+  // the moved cards light up briefly, so it is clear where they went
+  for (const r of records) {
+    const card = $('list').querySelector(`.note[data-id="${CSS.escape(r.id)}"]`);
+    if (!card) continue;
+    card.classList.add('flash');
+    setTimeout(() => card.classList.remove('flash'), 1300);
+  }
 }
 
 async function lockNotes(list) {
@@ -1159,13 +1210,18 @@ async function openDrawer() {
   box.append(el('h4', 'drawer-sub', 'Aplikacija'));
   const set = row(false);
   set.append(pickBtn('settings', 'Postavke', null, closeThen(openSettings)));
+  const cloud = row(false);
+  cloud.append(pickBtn('cloud', 'OneDrive', null, closeThen(openOneDriveSheet)));
+  const cs = el('span', 'count od-status', odStatusText());
+  cloud.querySelector('.pick').append(cs);
+  if (od?.needsLogin || odState.lockConflict) cs.classList.add('warn');
   const last = Number(loadPref('lastBackup', 0));
   const exp = row(false);
   exp.append(pickBtn('download', 'Izvezi kopiju', null, closeThen(() => openExportSheet())));
   exp.querySelector('.pick').append(el('span', 'count', last ? formatDay(last) : 'nikad'));
   const imp = row(false);
   imp.append(pickBtn('upload', 'Uvezi', null, closeThen(openImportSheet)));
-  box.append(set, exp, imp, el('p', 'version', 'Bilješke · verzija ' + APP_VERSION));
+  box.append(set, cloud, exp, imp, el('p', 'version', 'Bilješke · verzija ' + APP_VERSION));
 
   drawerOpen = true;
   $('drawer').classList.add('open');
@@ -1351,7 +1407,7 @@ function runTransaction(stores, fill) {
   return new Promise((res, rej) => {
     const t = db.transaction(stores, 'readwrite');
     fill(t);
-    t.oncomplete = res;
+    t.oncomplete = () => { odSoon(); res(); };
     t.onerror = () => rej(t.error);
   });
 }
@@ -1441,6 +1497,9 @@ function openNoteMenu(n) {
   showSheet(sh => {
     sh.append(sheetTitle(n.title || 'Bez naslova'));
     const items = [
+      n.pinned
+        ? { icon: 'unpin', label: 'Otkvači', onClick: () => pinNotes([n], false) }
+        : { icon: 'pin', label: 'Prikvači na vrh', onClick: () => pinNotes([n], true) },
       { icon: 'folder', label: 'Premjesti u mapu', onClick: () => openMoveSheet([n]) },
     ];
     if (navigator.share) items.push({ icon: 'share', label: 'Podijeli', onClick: () => shareNote(n) });
@@ -1923,6 +1982,32 @@ async function importForeign(found) {
 }
 
 // own backup file (already parsed)
+// A folder / note from outside (a backup or OneDrive) with only the fields the app knows, checked and cleaned
+function cleanFolder(f) {
+  if (!f || typeof f.id !== 'string' || typeof f.name !== 'string') return null;
+  const color = OLD_COLORS.includes(f.color) ? COLORS[OLD_COLORS.indexOf(f.color)]
+    : /^#[0-9a-f]{6}$/i.test(f.color) ? f.color : COLORS[5];
+  const folder = { id: f.id, name: f.name.slice(0, 40), color, created: Number(f.created) || 0 };
+  if (f.locked) folder.locked = true;
+  return folder;
+}
+
+function cleanNote(n) {
+  if (!n || typeof n.id !== 'string' || typeof n.updated !== 'number') return null;
+  const enc = n.enc;
+  const bin = v => v instanceof Uint8Array || v instanceof ArrayBuffer;
+  if (n.locked && !(bin(enc?.iv) && bin(enc.data))) return null;
+  const note = {
+    id: n.id, title: String(n.title || ''), folderId: typeof n.folderId === 'string' ? n.folderId : null,
+    updated: n.updated, created: Number(n.created) || n.updated, images: Number(n.images) || 0,
+    body: n.locked ? '' : String(n.body || ''),
+    html: n.locked ? '' : sanitize(String(n.html ?? textToHtml(n.body || ''))),
+  };
+  if (n.locked) { note.locked = true; note.enc = { iv: enc.iv, data: enc.data }; note.images = 0; if (n.lockedByFolder) note.lockedByFolder = true; }
+  if (n.pinned === true) note.pinned = true;
+  return note;
+}
+
 async function importBackupData(data) {
   if (data.encrypted) {
     const lock = data.lock;
@@ -1969,25 +2054,17 @@ async function importBackupData(data) {
   let added = 0, skipped = 0;
   await runTransaction(['notes', 'folders', 'meta'], t => {
     for (const f of data.folders) {
-      if (!f || typeof f.id !== 'string' || typeof f.name !== 'string' || localFolders.has(f.id)) continue;
-      const color = OLD_COLORS.includes(f.color) ? COLORS[OLD_COLORS.indexOf(f.color)]
-        : /^#[0-9a-f]{6}$/i.test(f.color) ? f.color : COLORS[5];
-      const folder = { id: f.id, name: f.name.slice(0, 40), color, created: Number(f.created) || 0 };
-      if (f.locked && lockedUsable) folder.locked = true;
+      const folder = cleanFolder(f);
+      if (!folder || localFolders.has(folder.id)) continue;
+      if (!lockedUsable) delete folder.locked;
       t.objectStore('folders').put(folder);
     }
     for (const n of data.notes) {
-      if (!n || typeof n.id !== 'string' || typeof n.updated !== 'number') continue;
-      if (n.locked && (!n.enc || !lockedUsable)) { skipped++; continue; }
-      const cur = localNotes.get(n.id);
-      if (cur && cur.updated >= n.updated) continue;
-      const note = {
-        id: n.id, title: String(n.title || ''), folderId: typeof n.folderId === 'string' ? n.folderId : null,
-        updated: n.updated, created: Number(n.created) || n.updated, images: Number(n.images) || 0,
-        body: n.locked ? '' : String(n.body || ''),
-        html: n.locked ? '' : sanitize(String(n.html ?? textToHtml(n.body || ''))),
-      };
-      if (n.locked) { note.locked = true; note.enc = n.enc; note.images = 0; if (n.lockedByFolder) note.lockedByFolder = true; }
+      const note = cleanNote(n);
+      if (!note) continue;
+      if (note.locked && !lockedUsable) { skipped++; continue; }
+      const cur = localNotes.get(note.id);
+      if (cur && cur.updated >= note.updated) continue;
       t.objectStore('notes').put(note);
       added++;
     }
@@ -2245,38 +2322,310 @@ function listKind(list) {
   return 'bullet';
 }
 
-// kind: bullet | number | dash | arrow | todo. Choosing the current kind removes the list.
-function setList(kind) {
+/* ---- Lists (v1.6.0) ----
+   Lists are built here instead of with the browser's insertOrderedList/insertUnorderedList:
+   those move the caret to the start of the line and give different HTML in every browser.
+   A sub-list sits right after its parent item, inside the same list (<ol><li>a</li><ol><li>b</li></ol></ol>),
+   which is also what Chrome itself produces when Enter is pressed in a sub-list. */
+
+const isList = e => !!e && e.nodeType === Node.ELEMENT_NODE && (e.tagName === 'UL' || e.tagName === 'OL');
+const BLOCKS = new Set(['DIV', 'P', 'H1', 'H2', 'H3', 'UL', 'OL', 'LI']);
+let movedTo = new Map();        // element replaced during a list change -> its replacement (to put the caret back)
+
+// caret/selection as points that survive moving nodes around
+function saveCaret() {
+  const sel = getSelection();
+  if (!sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  const pt = (c, o) => ({ c, o, before: c.nodeType === Node.TEXT_NODE ? null : c.childNodes[o] || null });
+  return [pt(r.startContainer, r.startOffset), pt(r.endContainer, r.endOffset)];
+}
+
+function restoreCaret(saved, fallback) {
+  const body = $('body');
+  const where = p => {
+    if (!p) return null;
+    if (p.c.nodeType === Node.TEXT_NODE && body.contains(p.c)) return [p.c, Math.min(p.o, p.c.length)];
+    if (p.before && body.contains(p.before)) return [p.before.parentNode, [...p.before.parentNode.childNodes].indexOf(p.before)];
+    let c = p.c;
+    while (movedTo.has(c)) c = movedTo.get(c);
+    if (c.nodeType === Node.ELEMENT_NODE && body.contains(c)) return [c, Math.min(p.o, c.childNodes.length)];
+    return null;
+  };
+  let a = saved && where(saved[0]);
+  let b = saved && where(saved[1]);
+  if (!a && fallback && body.contains(fallback)) a = [fallback, fallback.childNodes.length];
+  if (!a) return;
+  if (!b) b = a;
+  const r = document.createRange();
+  r.setStart(...a);
+  try { r.setEnd(...b); } catch { r.collapse(true); }
+  if (r.collapsed && (r.startContainer !== a[0] || r.startOffset !== a[1])) r.setStart(...a);
+  const sel = getSelection();
+  sel.removeAllRanges();
+  sel.addRange(r);
+}
+
+// Every line directly in the editor gets its own <div>. Chrome leaves the first line
+// as bare text, and lines separated by <br> (pasted text, photos) have no block of their own.
+function wrapLooseLines() {
+  const body = $('body');
+  let run = [];
+  const caret = getSelection().anchorNode;
+  const flush = () => {
+    const keep = run.some(n => n.nodeType !== Node.TEXT_NODE || n.data.trim() || n === caret);
+    if (run.length && keep) {
+      const d = document.createElement('div');
+      run[0].before(d);
+      d.append(...run);
+    }
+    run = [];
+  };
+  for (const n of [...body.childNodes]) {
+    if (n.nodeType === Node.ELEMENT_NODE && BLOCKS.has(n.tagName)) { flush(); continue; }
+    run.push(n);
+    if (n.nodeName === 'BR') flush();        // <br> ends the line and stays at the end of its <div>
+  }
+  flush();
+}
+
+// lines the user can turn into list items: plain blocks at the top and all list items
+function lineElements() {
+  const body = $('body');
+  return [...body.querySelectorAll('li'), ...[...body.children].filter(e => !isList(e) && BLOCKS.has(e.tagName))]
+    .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+}
+
+function selectedLines() {
+  const sel = getSelection();
+  if (!sel.rangeCount) return [];
+  const r = sel.getRangeAt(0);
+  let lines = lineElements().filter(e => r.intersectsNode(e));
+  // a selection that ends right at the start of the next line does not take that line too
+  if (lines.length > 1 && !r.collapsed) {
+    const last = lines[lines.length - 1];
+    const head = document.createRange();
+    head.setStart(last, 0);
+    head.setEnd(r.endContainer, r.endOffset);
+    if (!head.toString() && !head.cloneContents().querySelector?.('img')) lines.pop();
+  }
+  return lines;
+}
+
+function newList(kind) {
+  const l = document.createElement(kind === 'number' ? 'ol' : 'ul');
+  if (kind !== 'number' && kind !== 'bullet') l.className = kind;
+  return l;
+}
+
+function setListKind(list, kind) {
+  let l = list;
+  const tag = kind === 'number' ? 'OL' : 'UL';
+  if (list.tagName !== tag) {
+    l = document.createElement(tag);
+    l.append(...list.childNodes);
+    list.replaceWith(l);
+    movedTo.set(list, l);
+  }
+  l.removeAttribute('class');
+  if (kind !== 'number' && kind !== 'bullet') l.className = kind;
+  return l;
+}
+
+// a line (<div>) becomes one or more items; <br> inside it starts a new item
+function blockToItems(b) {
+  const parts = [[]];
+  for (const n of [...b.childNodes]) {
+    if (n.nodeName === 'BR') parts.push([]);
+    else parts[parts.length - 1].push(n);
+  }
+  if (parts.length > 1 && !parts[parts.length - 1].length) parts.pop();
+  return parts.map(p => {
+    const li = document.createElement('li');
+    li.append(...p);
+    if (!li.textContent && !li.querySelector('img, br')) li.append(document.createElement('br'));   // keeps an empty item visible
+    return li;
+  });
+}
+
+// items after `li` go into a new list of the same kind right after li's list
+function splitListAfter(li) {
+  const list = li.parentElement;
+  if (!li.nextSibling) return null;
+  const tail = list.cloneNode(false);
+  while (li.nextSibling) tail.append(li.nextSibling);
+  list.after(tail);
+  return tail;
+}
+
+// list items stay in the list that contains them; the list around a nested list is its parent level
+function parentLevel(li) {
+  const list = li.parentElement;
+  const up = list?.parentElement;
+  if (isList(up)) return { anchor: list, outer: up };
+  if (up?.tagName === 'LI' && isList(up.parentElement)) return { anchor: up, outer: up.parentElement };
+  return null;
+}
+
+// one level deeper: the item hangs under the item above it (its own sub-items move with it)
+function indentItem(li) {
+  const list = li.parentElement;
+  const prev = li.previousElementSibling;
+  if (!prev) return false;                       // the first item has nothing to hang under
+  const kids = isList(li.nextElementSibling) ? li.nextElementSibling : null;
+  let sub;
+  if (isList(prev)) sub = prev;
+  else if (prev.tagName === 'LI' && isList(prev.lastElementChild)) sub = prev.lastElementChild;
+  else {
+    sub = list.cloneNode(false);
+    li.before(sub);
+  }
+  sub.append(li);
+  if (kids) sub.append(kids);
+  return true;
+}
+
+// one level up; the items below it in the same sub-list become its sub-items
+function outdentItem(li) {
+  const lvl = parentLevel(li);
+  if (!lvl) return false;
+  const list = li.parentElement;
+  const tail = splitListAfter(li);
+  lvl.anchor.after(li);
+  if (tail) li.after(tail);
+  if (!list.children.length) list.remove();
+  return true;
+}
+
+// the item becomes a normal line again
+function unlistItem(li) {
+  while (parentLevel(li)) outdentItem(li);
+  const list = li.parentElement;
+  if (!isList(list)) return null;
+  splitListAfter(li);
+  const div = document.createElement('div');
+  div.append(...li.childNodes);
+  if (!div.firstChild) div.append(document.createElement('br'));
+  list.after(div);
+  li.remove();
+  movedTo.set(li, div);
+  if (!list.children.length) list.remove();
+  return div;
+}
+
+// neighbouring lists of the same kind at the top are joined (numbering continues)
+function joinLists() {
+  for (const l of [...$('body').querySelectorAll('ul, ol')]) {
+    const next = l.nextElementSibling;
+    if (l.isConnected && isList(next) && next.tagName === l.tagName && next.className === l.className
+        && next.firstElementChild?.tagName === 'LI') {
+      l.append(...next.childNodes);
+      next.remove();
+    }
+  }
+}
+
+function listChange(fn) {
   ensureCaret();
-  const list = selectionElement()?.closest('li')?.parentElement;
-  const cur = listKind(list);
-  const want = kind === 'number' ? 'OL' : 'UL';
-  let target = list;
-  if (cur === kind) {
-    document.execCommand(want === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
-    target = null;
-  } else if (!list) {
-    document.execCommand(want === 'OL' ? 'insertOrderedList' : 'insertUnorderedList');
-    target = selectionElement()?.closest('li')?.parentElement;
-  } else if (list.tagName !== want) {
-    // switch the whole list between <ul> and <ol>, keeping the caret where it was
-    const r = getSelection().getRangeAt(0);
-    const [sc, so, ec, eo] = [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
-    target = document.createElement(want);
-    target.append(...list.childNodes);
-    list.replaceWith(target);
-    const nr = document.createRange();
-    nr.setStart(sc, so);
-    nr.setEnd(ec, eo);
-    getSelection().removeAllRanges();
-    getSelection().addRange(nr);
-  }
-  if (target) {
-    target.removeAttribute('class');
-    if (want === 'UL' && kind !== 'bullet') target.classList.add(kind);
-  }
+  const saved = saveCaret();
+  movedTo = new Map();
+  wrapLooseLines();
+  restoreCaret(saved);
+  const fallback = fn(selectedLines());
+  restoreCaret(saved, fallback);
+  movedTo = new Map();
   markDirty();
   updateToolbar();
+}
+
+// kind: bullet | number | dash | arrow | todo. Choosing the current kind removes the list.
+function setList(kind) {
+  listChange(lines => {
+    if (!lines.length) return null;
+    if (lines.every(e => e.tagName === 'LI' && listKind(e.parentElement) === kind)) {
+      let first = null;
+      for (const li of lines) first = first || unlistItem(li);
+      return first;
+    }
+    // touched lists change kind as a whole, so a list never has mixed markers
+    for (const l of new Set(lines.filter(e => e.tagName === 'LI').map(e => e.parentElement))) setListKind(l, kind);
+    let first = null, list = null;
+    for (const b of lines.filter(e => e.tagName !== 'LI')) {
+      const items = blockToItems(b);
+      // consecutive lines go into the same list
+      if (!list || list.nextSibling !== b) {
+        list = newList(kind);
+        b.before(list);
+      }
+      list.append(...items);
+      b.remove();
+      movedTo.set(b, items[0]);
+      first = first || items[0];
+    }
+    joinLists();
+    return first;
+  });
+}
+
+// deeper (Tab) or back out (Shift+Tab) for the selected items
+function indentList(deeper) {
+  const lis = selectedLines().filter(e => e.tagName === 'LI');
+  if (!lis.length) return false;
+  listChange(() => {
+    for (const li of deeper ? lis : lis.reverse()) (deeper ? indentItem : outdentItem)(li);
+    return null;
+  });
+  return true;
+}
+
+// typing "- ", "* ", "1. ", "-> " or "[] " at the start of a line starts a list
+const LIST_SHORTCUTS = [[/^[-–—]$/, 'dash'], [/^[*•]$/, 'bullet'], [/^1[.)]$/, 'number'], [/^(->|→)$/, 'arrow'], [/^\[ ?\]$/, 'todo']];
+function listShortcut() {
+  const sel = getSelection();
+  if (!sel.isCollapsed || sel.anchorNode?.nodeType !== Node.TEXT_NODE) return;
+  const node = sel.anchorNode;
+  const off = sel.anchorOffset;
+  const typed = node.data.slice(0, off).replace(/ /g, ' ');
+  if (!typed.endsWith(' ') || typed.length > 4) return;
+  const kind = LIST_SHORTCUTS.find(([re]) => re.test(typed.slice(0, -1)))?.[1];
+  if (!kind || node.parentElement.closest('li')) return;
+  // the marker must be the very start of the line
+  const body = $('body');
+  let line = node;
+  while (line.parentNode !== body) line = line.parentNode;
+  if (line.nodeType === Node.TEXT_NODE || line.nodeName === 'BR') {
+    let p = line.previousSibling;
+    while (p && p.nodeName !== 'BR' && !BLOCKS.has(p.nodeName)) { if (p.textContent) return; p = p.previousSibling; }
+  } else {
+    const r = document.createRange();
+    r.setStart(line, 0);
+    r.setEnd(node, 0);
+    if (r.toString() || r.cloneContents().querySelector('img')) return;
+  }
+  node.deleteData(0, off);
+  const r = document.createRange();
+  r.setStart(node, 0);
+  sel.removeAllRanges();
+  sel.addRange(r);
+  setList(kind);
+}
+
+// Backspace at the start of an item removes the marker first (sub-item: one level up), like in Word
+function backspaceInList(e) {
+  const sel = getSelection();
+  if (!sel.isCollapsed || !sel.rangeCount) return;
+  const li = selectionElement()?.closest('li');
+  if (!li) return;
+  const r = document.createRange();
+  r.setStart(li, 0);
+  r.setEnd(sel.anchorNode, sel.anchorOffset);
+  if (r.toString().replace(/​/g, '') || r.cloneContents().querySelector('img')) return;
+  e.preventDefault();
+  listChange(() => {
+    if (parentLevel(li)) outdentItem(li);
+    else return unlistItem(li);
+    return null;
+  });
 }
 
 /* Toolbar (hidden behind the pencil) and its option panels */
@@ -2342,6 +2691,19 @@ function openPanel(cmd) {
       const b = opt('glyph-opt', label, cur === v, () => setList(v));
       b.textContent = glyph;
     }
+    // deeper / back out: the panel stays open, so the button can be tapped again
+    const inList = !!caretElement()?.closest('li');
+    for (const [deeper, label, ic] of [[false, 'Izvuci', 'outdent'], [true, 'Uvuci', 'indent']]) {
+      const b = el('button', 'opt glyph-opt indent-opt');
+      b.type = 'button';
+      b.title = label;
+      b.setAttribute('aria-label', label);
+      b.innerHTML = icon(ic);
+      b.disabled = !inList;
+      b.onclick = () => { indentList(deeper); updateToolbar(); };
+      row.append(b);
+    }
+    row.lastElementChild.previousElementSibling.before(el('span', 'opt-sep'));
   } else {
     row.classList.add('colors');
     opt('swatch none', cmd === 'color' ? 'Zadana boja' : 'Bez', !cur, () => applyStyle(attr, null)).innerHTML = icon('close');
@@ -2432,6 +2794,554 @@ async function insertImage(file) {
   markDirty();
 }
 
+/* ---------------- OneDrive sync (v1.6.0) ----------------
+   Notes and folders are copied to the user's OneDrive (folder Apps/Bilješke) and kept the same on every device.
+   Login: Microsoft identity platform, OAuth 2.0 "authorization code" flow with PKCE – no server and no secret,
+   the app talks to Microsoft directly. Files on OneDrive:
+     index.json          every note and folder with a revision code (deleted ones too, so a delete reaches the other devices)
+     notes/<id>.json     one note (a locked note stays encrypted, exactly as it is on the device)
+     folders/<id>.json   one folder
+   One sync: read index.json → compare it with what this device saw last time (revision codes) and with a fingerprint
+   of every local note → download what changed elsewhere, upload what changed here → write index.json, but only if
+   no other device wrote it in the meantime (If-Match); otherwise start again. If the same note changed on two devices,
+   the newer edit wins. */
+
+const OD_CLIENT_ID = '';          // "Application (client) ID" of the app registration in Microsoft Entra (README)
+const OD_AUTH = 'https://login.microsoftonline.com/common/oauth2/v2.0';
+const OD_SCOPES = 'openid profile offline_access Files.ReadWrite';
+const OD_GRAPH = 'https://graph.microsoft.com/v1.0';
+const OD_DIR = ['Apps', 'Bilješke'];
+const OD_KEEP_DELETED = 60 * 864e5;    // deleted notes are remembered in index.json for 60 days
+const OD_POLL = 60000;                 // while the app is open, look for changes from other devices every minute
+
+function loadJSON(key, def) {
+  try { return JSON.parse(loadPref(key, '')) ?? def; } catch { return def; }
+}
+const odClientId = () => OD_CLIENT_ID || loadPref('odClientId', '');
+const odRedirect = () => location.origin + location.pathname.replace(/index\.html$/, '');
+const newSyncState = () => ({ items: {}, last: 0, ready: false, lockConflict: false });
+
+let od = loadJSON('od', null);         // login: { refresh, access, exp, rtExp, user, needsLogin }
+let odState = loadJSON('odSync', null) || newSyncState();
+let odBusy = false, odAgain = false, odTimer = null;
+let odDirty = true;                    // something changed here since the last sync
+let odStatus = '';                     // '' | sync | ok | offline | login | error
+const odConnected = () => !!(od?.refresh && odClientId());
+const saveOd = () => savePref('od', JSON.stringify(od));
+const saveOdState = () => savePref('odSync', JSON.stringify(odState));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function odError(code, msg) {
+  const e = new Error(msg || code);
+  e.code = code;
+  return e;
+}
+
+// any local change: sync a few seconds later (several quick changes go together)
+function odSoon(ms = 3000) {
+  odDirty = true;
+  if (!odConnected() || od.needsLogin) return;
+  clearTimeout(odTimer);
+  odTimer = setTimeout(odSync, ms);
+}
+
+/* ---- login ---- */
+
+const b64url = bytes => toB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// goes to the Microsoft sign-in page and comes back with ?code=… (silent: no page, if still signed in there)
+async function odLogin(silent) {
+  const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(verifier))));
+  const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
+  savePref('odAuth', JSON.stringify({ verifier, state, silent: !!silent }));
+  const p = new URLSearchParams({
+    client_id: odClientId(), response_type: 'code', response_mode: 'query', redirect_uri: odRedirect(),
+    scope: OD_SCOPES, state, code_challenge: challenge, code_challenge_method: 'S256',
+  });
+  if (silent) {
+    p.set('prompt', 'none');
+    if (od?.user) p.set('login_hint', od.user);
+  } else {
+    p.set('prompt', 'select_account');
+  }
+  await flushSave();
+  location.assign(`${OD_AUTH}/authorize?${p}`);
+}
+
+async function odTokenRequest(params) {
+  const res = await fetch(`${OD_AUTH}/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: odClientId(), scope: OD_SCOPES, ...params }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw odError(data.error || 'token', data.error_description);
+  return data;
+}
+
+function odSaveTokens(t, fresh) {
+  let user = od?.user || '';
+  if (t.id_token) {
+    try {
+      const part = t.id_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      const c = JSON.parse(td.decode(fromB64(part + '='.repeat((4 - part.length % 4) % 4))));
+      user = c.preferred_username || c.email || c.name || user;
+    } catch { /* keep the old name */ }
+  }
+  od = {
+    refresh: t.refresh_token || od?.refresh,
+    access: t.access_token,
+    exp: Date.now() + ((t.expires_in || 3600) - 120) * 1000,
+    // the sign-in of a web app is valid for 24 hours, then it has to be renewed on the Microsoft page
+    rtExp: fresh || !od?.rtExp ? Date.now() + 24 * 3600e3 : od.rtExp,
+    user,
+  };
+  saveOd();
+}
+
+// back from the Microsoft page: ?code=…&state=… (or ?error=…)
+async function odHandleRedirect() {
+  const p = new URLSearchParams(location.search);
+  if (!p.has('state') || !(p.has('code') || p.has('error'))) return;
+  history.replaceState(null, '', location.pathname);       // clean address
+  const auth = loadJSON('odAuth', null);
+  try { localStorage.removeItem('odAuth'); } catch { /* ignore */ }
+  if (!auth || auth.state !== p.get('state')) return;
+  if (p.has('error')) {
+    if (auth.silent) {
+      if (od) { od.needsLogin = true; saveOd(); }
+      odStatus = 'login';
+    } else if (p.get('error') !== 'access_denied') {
+      toast('Prijava u OneDrive nije uspjela');
+    }
+    return;
+  }
+  const before = od?.user;
+  try {
+    const t = await odTokenRequest({
+      grant_type: 'authorization_code', code: p.get('code'), redirect_uri: odRedirect(), code_verifier: auth.verifier,
+    });
+    odSaveTokens(t, true);
+  } catch {
+    toast('Prijava u OneDrive nije uspjela');
+    return;
+  }
+  // another account = another OneDrive: start comparing from zero
+  if (!before || before !== od.user) {
+    odState = newSyncState();
+    saveOdState();
+  }
+  if (!auth.silent) toast('OneDrive je povezan');
+}
+
+async function odToken() {
+  if (!od?.refresh || od.needsLogin) throw odError('login');
+  if (od.access && Date.now() < od.exp) return od.access;
+  try {
+    odSaveTokens(await odTokenRequest({ grant_type: 'refresh_token', refresh_token: od.refresh }), false);
+    return od.access;
+  } catch (e) {
+    if (e.code === 'invalid_grant' || e.code === 'interaction_required' || e.code === 'login_required') {
+      od.needsLogin = true;
+      od.access = null;
+      saveOd();
+      throw odError('login');
+    }
+    throw e;
+  }
+}
+
+// When the 24-hour sign-in runs out, it is renewed with a quick trip to the Microsoft page (no typing if still
+// signed in there). Only from the list, with nothing open, at most every 10 minutes.
+function odMaybeRenew(atStart) {
+  if (!odConnected() || !navigator.onLine || view !== 'home' || layers.length || current) return false;
+  const due = od.needsLogin || (atStart && Date.now() > (od.rtExp || 0) - 2 * 3600e3);
+  if (!due || Date.now() - Number(loadPref('odRenewAt', 0)) < 10 * 60000) return false;
+  savePref('odRenewAt', String(Date.now()));
+  odLogin(true);
+  return true;
+}
+
+/* ---- OneDrive files (Microsoft Graph) ---- */
+
+const odPath = (...parts) => '/me/drive/root:/' + [...OD_DIR, ...parts].map(encodeURIComponent).join('/') + ':';
+
+async function graph(path, opts = {}, retry = 2) {
+  const token = await odToken();
+  const res = await fetch(path.startsWith('http') ? path : OD_GRAPH + path,
+    { ...opts, headers: { Authorization: 'Bearer ' + token, ...opts.headers } });
+  if (res.status === 401 && retry) { od.exp = 0; return graph(path, opts, retry - 1); }
+  if ((res.status === 429 || res.status >= 500) && retry) {     // busy: wait a little and try again
+    await sleep(Math.min(20, Number(res.headers.get('Retry-After')) || 2) * 1000);
+    return graph(path, opts, retry - 1);
+  }
+  return res;
+}
+const httpError = res => odError('http', 'OneDrive ' + res.status);
+
+// file info (eTag, download link), or null if the file does not exist
+async function odInfo(...parts) {
+  const res = await graph(odPath(...parts));
+  if (res.status === 404) return null;
+  if (!res.ok) throw httpError(res);
+  return res.json();
+}
+
+// file content and its eTag, or null if the file does not exist
+async function odRead(...parts) {
+  return odFetch(await odInfo(...parts));
+}
+async function odFetch(meta) {
+  if (!meta) return null;
+  const file = await fetch(meta['@microsoft.graph.downloadUrl']);    // short-lived link, no login needed
+  if (!file.ok) throw httpError(file);
+  return { etag: meta.eTag, text: await file.text() };
+}
+
+// ifMatch: eTag = only if nobody changed the file, null = only if it does not exist yet; false = changed meanwhile
+async function odWrite(parts, text, ifMatch) {
+  let url = odPath(...parts) + '/content';
+  const headers = { 'Content-Type': 'application/json' };
+  if (ifMatch) headers['If-Match'] = ifMatch;
+  else if (ifMatch === null) url += '?@microsoft.graph.conflictBehavior=fail';
+  const res = await graph(url, { method: 'PUT', headers, body: text });
+  if (res.status === 412 || res.status === 409) return false;
+  if (!res.ok) throw httpError(res);
+  return (await res.json()).eTag || true;
+}
+
+async function odDelete(...parts) {
+  const res = await graph(odPath(...parts), { method: 'DELETE' });
+  if (!res.ok && res.status !== 404) throw httpError(res);
+}
+
+async function odEnsureFolders() {
+  if (odState.ready) return;
+  const make = async (parent, name) => {
+    const url = parent.length ? '/me/drive/root:/' + parent.map(encodeURIComponent).join('/') + ':/children' : '/me/drive/root/children';
+    const res = await graph(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }),
+    });
+    if (!res.ok && res.status !== 409) throw httpError(res);      // 409: it is already there
+  };
+  await make([], OD_DIR[0]);
+  await make([OD_DIR[0]], OD_DIR[1]);
+  await make(OD_DIR, 'notes');
+  await make(OD_DIR, 'folders');
+  odState.ready = true;
+  saveOdState();
+}
+
+// runs `fn` for every item, a few at a time
+async function inParallel(list, fn, n = 4) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, list.length) }, async () => {
+    while (i < list.length) await fn(list[i++]);
+  }));
+}
+
+/* ---- sync ---- */
+
+async function fingerprint(rec) {
+  const buf = await crypto.subtle.digest('SHA-256', te.encode(JSON.stringify(rec, backupReplacer)));
+  return toB64(new Uint8Array(buf, 0, 15));
+}
+const lockIdOf = l => (l && l.kind === 'pin' && l.salt ? toB64(new Uint8Array(l.salt)) : null);
+const newRev = () => crypto.randomUUID().slice(0, 8);
+const fileOf = key => [key[0] === 'n' ? 'notes' : 'folders', key.slice(2) + '.json'];
+
+function cleanLock(l) {
+  const bin = v => v instanceof Uint8Array;
+  if (!l || l.kind !== 'pin' || !bin(l.salt) || !bin(l.check?.iv) || !bin(l.check?.data)) return null;
+  return { id: 'lock', kind: 'pin', salt: l.salt, iterations: Number(l.iterations) || KDF_ITERATIONS, check: { iv: l.check.iv, data: l.check.data } };
+}
+
+// quick: only a look whether index.json changed (the minute-by-minute check); a full sync runs when it did
+async function odSync(quick) {
+  clearTimeout(odTimer);
+  if (!odConnected() || od.needsLogin) return;
+  if (odBusy) { odAgain = true; return; }
+  if (!navigator.onLine) { setOdStatus('offline'); return; }
+  odBusy = true;
+  setOdStatus('sync');
+  try {
+    let done = false;
+    for (let i = 0; i < 4 && !done; i++) done = await odSyncOnce(quick && i === 0);   // false: another device wrote meanwhile
+    if (!done) throw odError('busy');
+    odState.last = Date.now();
+    saveOdState();
+    setOdStatus('ok');
+  } catch (e) {
+    if (e.code !== 'login') console.warn('OneDrive sync:', e);
+    setOdStatus(e.code === 'login' ? 'login' : !navigator.onLine || e instanceof TypeError ? 'offline' : 'error');
+  } finally {
+    odBusy = false;
+    if (odAgain) { odAgain = false; odSoon(800); }
+  }
+}
+
+async function odSyncOnce(quick) {
+  await odEnsureFolders();
+  const idxInfo = await odInfo('index.json');
+  if (quick && !odDirty && idxInfo && idxInfo.eTag === odState.etag) return true;    // nothing new anywhere
+  odDirty = false;
+  const idxFile = await odFetch(idxInfo);
+  let index = { app: 'biljeske', v: 1, items: {}, lock: null };
+  if (idxFile) {
+    const d = JSON.parse(idxFile.text, backupReviver);
+    if (d?.app !== 'biljeske' || typeof d.items !== 'object') throw odError('index', 'index.json is not ours');
+    index = d;
+  }
+  // no index on OneDrive (first sync, or the folder was deleted there): nothing counts as "deleted elsewhere"
+  const seen = idxFile ? odState.items : {};
+
+  const [notes, folders, localLockRec] = await Promise.all([getAll('notes'), getAll('folders'), getOne('meta', 'lock')]);
+  const local = new Map([...notes.map(n => ['n:' + n.id, n]), ...folders.map(f => ['f:' + f.id, f])]);
+
+  // PIN: locked notes can only be opened with the PIN they were locked with, so all devices need the same one
+  const remoteLock = cleanLock(index.lock);
+  const localId = lockIdOf(localLockRec), remoteId = lockIdOf(remoteLock);
+  const localLocked = notes.some(n => n.locked) || folders.some(f => f.locked);
+  const remoteLocked = Object.values(index.items).some(e => e.l && !e.d);
+  let adoptLock = null, indexLock = remoteLock, lockConflict = false;
+  if (localId !== remoteId) {
+    if (!remoteId) indexLock = localId ? localLockRec : null;
+    else if (!localLocked) adoptLock = remoteLock;                // this device takes over the PIN from OneDrive
+    else if (!remoteLocked && localId) indexLock = localLockRec;
+    else lockConflict = true;                                      // two different PINs: locked notes wait
+  }
+
+  const now = Date.now();
+  const items = { ...index.items };
+  const state = {};
+  const uploads = [], downloads = [], deleteHere = [], deleteThere = [];
+  let later = false;                     // something was left for the next sync
+  for (const key of new Set([...local.keys(), ...Object.keys(index.items), ...Object.keys(seen)])) {
+    const L = local.get(key), R = index.items[key], S = seen[key];
+    if ((current && key === 'n:' + current.id) || (lockConflict && (L?.locked || R?.l))) {
+      if (S) state[key] = S;               // open in the editor / different PIN: next time
+      later = true;
+      continue;
+    }
+    const h = L ? await fingerprint(L) : null;
+    const changedHere = L ? !S || S.h !== h : !!S && S.h !== null;
+    const changedThere = R ? !S || R.r !== S.r : !!S && S.h !== null;
+    if (!changedHere && !changedThere) { if (S) state[key] = S; continue; }
+    let winner = changedHere ? 'here' : 'there';
+    if (changedHere && changedThere) {
+      if (!L) winner = R && !R.d ? 'there' : 'none';      // deleted here, edited there: keep the edit
+      else if (!R || R.d) winner = 'here';                // edited here, deleted there: keep the edit
+      else winner = (L.updated || 0) > (R.u || 0) ? 'here' : 'there';   // newer edit wins
+    }
+    if (winner === 'here') {
+      const r = newRev();
+      if (L) {
+        items[key] = { r, u: L.updated || now };
+        if (L.locked) items[key].l = 1;
+        uploads.push({ key, rec: L, r });
+        state[key] = { r, h };
+      } else if (R && !R.d) {
+        items[key] = { r, d: now };
+        deleteThere.push(key);
+        state[key] = { r, h: null };
+      }
+    } else if (winner === 'there') {
+      if (R && !R.d) downloads.push({ key, R });
+      else {
+        if (L) deleteHere.push(key);
+        if (R) state[key] = { r: R.r, h: null };
+      }
+    }
+  }
+
+  // download first (nothing changes on the device until index.json is written)
+  const got = [];
+  await inParallel(downloads, async d => {
+    const f = await odRead(...fileOf(d.key));
+    if (!f) return;                                       // not there yet: try again next time
+    const item = JSON.parse(f.text, backupReviver)?.item;
+    const rec = d.key[0] === 'n' ? cleanNote(item) : cleanFolder(item);
+    if (!rec || rec.id !== d.key.slice(2)) return;
+    const h = await fingerprint(rec);
+    const L = local.get(d.key);
+    got.push({ key: d.key, rec, r: d.R.r, h, same: !!L && (await fingerprint(L)) === h });
+  });
+
+  await inParallel(uploads, u =>
+    odWrite(fileOf(u.key), JSON.stringify({ app: 'biljeske', v: 1, r: u.r, item: u.rec }, backupReplacer)));
+
+  const changed = uploads.length || deleteThere.length || adoptLock || indexLock !== remoteLock
+    || !idxFile || Object.values(items).some(e => e.d && now - e.d > OD_KEEP_DELETED);
+  if (changed) {
+    for (const [k, e] of Object.entries(items)) if (e.d && now - e.d > OD_KEEP_DELETED) delete items[k];
+    const text = JSON.stringify({ app: 'biljeske', v: 1, written: now, lock: indexLock, items }, backupReplacer);
+    const etag = await odWrite(['index.json'], text, idxFile ? idxFile.etag : null);
+    if (!etag) { odDirty = true; return false; }
+    odState.etag = etag;
+  } else {
+    odState.etag = idxFile.etag;
+  }
+
+  // apply on this device; a note edited here since the sync started is left for the next sync
+  const fresh = new Map();
+  for (const g of got) fresh.set(g.key, g);
+  const check = [...got.map(g => g.key), ...deleteHere];
+  const stillSame = new Set();
+  for (const key of check) {
+    const before = local.get(key);
+    const now2 = await getOne(key[0] === 'n' ? 'notes' : 'folders', key.slice(2));
+    if (!before ? !now2 : now2 && (await fingerprint(now2)) === (await fingerprint(before))) stillSame.add(key);
+  }
+  let touched = false;
+  await new Promise((res, rej) => {
+    const t = db.transaction(['notes', 'folders', 'meta'], 'readwrite');
+    for (const g of got) {
+      if (!stillSame.has(g.key)) continue;
+      state[g.key] = { r: g.r, h: g.h };
+      if (g.same) continue;                       // the same content was here already
+      t.objectStore(g.key[0] === 'n' ? 'notes' : 'folders').put(g.rec);
+      touched = true;
+    }
+    for (const key of deleteHere) {
+      if (!stillSame.has(key)) continue;
+      t.objectStore(key[0] === 'n' ? 'notes' : 'folders').delete(key.slice(2));
+      touched = true;
+    }
+    if (adoptLock) t.objectStore('meta').put(adoptLock);
+    t.oncomplete = res;
+    t.onerror = () => rej(t.error);
+  });
+  for (const key of check) if (!stillSame.has(key) && seen[key]) state[key] = seen[key];
+  for (const d of downloads) if (!fresh.has(d.key) && seen[d.key]) state[d.key] = seen[d.key];   // not downloaded: next time
+  if (later || stillSame.size < check.length || fresh.size < downloads.length) odDirty = true;
+
+  odState.items = state;
+  odState.lockConflict = lockConflict;
+  saveOdState();
+
+  // deleted files on OneDrive (index.json already says they are gone, so this may fail without harm)
+  await inParallel(deleteThere, key => odDelete(...fileOf(key)).catch(() => {}));
+
+  if (touched) await odAfterRemoteChange();
+  return true;
+}
+
+// notes whose folder was deleted on another device go back to "Bilješke"; then the screen is refreshed
+async function odAfterRemoteChange() {
+  const ids = new Set((await getAll('folders')).map(f => f.id));
+  const orphans = (await getAll('notes')).filter(n => n.folderId && !ids.has(n.folderId));
+  if (orphans.length) {
+    await runTransaction(['notes'], t => {
+      for (const n of orphans) {
+        const r = { ...n, folderId: null };
+        if (r.lockedByFolder) delete r.lockedByFolder;    // stays locked with the PIN, like a single locked note
+        t.objectStore('notes').put(r);
+      }
+    });
+  }
+  if (view === 'home' && !selecting) render();
+}
+
+/* ---- status and screens ---- */
+
+function odStatusText() {
+  if (!odClientId() || !od?.refresh) return 'nije povezano';
+  if (od.needsLogin || odStatus === 'login') return 'prijavi se ponovno';
+  if (odStatus === 'sync') return 'sinkronizira…';
+  if (odStatus === 'offline') return 'nema mreže';
+  if (odStatus === 'error') return 'greška';
+  if (!odState.last) return 'povezano';
+  const d = new Date(odState.last);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : formatDay(odState.last);
+}
+
+function setOdStatus(s) {
+  odStatus = s;
+  for (const e of document.querySelectorAll('.od-status')) e.textContent = odStatusText();
+}
+
+function openOneDriveSheet() {
+  showSheet(sh => {
+    const box = el('div', 'pw-form od-sheet');
+    const head = el('h3', 'od-head');
+    head.innerHTML = icon('cloud');
+    head.append('OneDrive');
+    box.append(head);
+    const actions = el('div', 'actions');
+
+    if (!odClientId()) {
+      // the app registration is made once (README); its ID can be pasted here until it is built into the app
+      box.append(el('p', null, 'Za povezivanje treba ID aplikacije (Application / client ID) iz Microsoft Entra. Upute su u README-u na GitHubu.'));
+      const input = el('input');
+      input.placeholder = 'npr. 1a2b3c4d-…';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      const err = el('p', 'error');
+      const ok = el('button', null, 'Spremi ID');
+      ok.type = 'button';
+      ok.onclick = async () => {
+        const v = input.value.trim();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) { err.textContent = 'To ne izgleda kao ID aplikacije.'; return; }
+        savePref('odClientId', v);
+        await closeSheet();
+        openOneDriveSheet();
+      };
+      actions.append(ok);
+      box.append(input, err, actions);
+    } else if (!od?.refresh) {
+      box.append(el('p', null, 'Bilješke i mape spremaju se u tvoj OneDrive (mapa Apps/Bilješke) i ostaju iste na mobitelu i laptopu. ' +
+        'Zaključane bilješke ostaju šifrirane i na OneDriveu.'));
+      const go = el('button', 'wide-btn', 'Poveži OneDrive');
+      go.type = 'button';
+      go.onclick = () => odLogin(false);
+      box.append(go);
+    } else {
+      const info = el('div', 'od-info');
+      const who = el('div', 'od-line');
+      who.append(el('span', null, 'Račun'), el('b', null, od.user || 'Microsoft račun'));
+      const st = el('div', 'od-line');
+      st.append(el('span', null, 'Zadnja sinkronizacija'), el('b', 'od-status', odStatusText()));
+      info.append(who, st);
+      box.append(info);
+      if (od.needsLogin) {
+        box.append(el('p', null, 'Prijava je istekla. Prijavi se ponovno da se bilješke nastave sinkronizirati.'));
+        const go = el('button', 'wide-btn', 'Prijavi se ponovno');
+        go.type = 'button';
+        go.onclick = () => odLogin(false);
+        box.append(go);
+      }
+      if (odState.lockConflict)
+        box.append(el('p', 'od-warn', 'Na OneDriveu su bilješke zaključane drugim PIN-om. Zaključane bilješke se ne sinkroniziraju dok PIN nije isti na svim uređajima.'));
+    }
+    sh.append(box);
+    if (od?.refresh && odClientId()) {
+      const items = [];
+      if (!od.needsLogin) items.push({ icon: 'sync', label: 'Sinkroniziraj sada', onClick: async () => { await closeSheet(); await odSync(); toast(odStatus === 'ok' ? 'Sinkronizirano' : 'OneDrive: ' + odStatusText()); } });
+      items.push({ icon: 'close', label: 'Odspoji OneDrive', danger: true, onClick: odDisconnect });
+      sh.append(menuList(items));
+    }
+  });
+}
+
+async function odDisconnect() {
+  const ok = await confirmSheet({
+    title: 'Odspojiti OneDrive?',
+    text: 'Bilješke ostaju na ovom uređaju i na OneDriveu, ali se više neće sinkronizirati. Možeš ga ponovno povezati kad god želiš.',
+    confirmLabel: 'Odspoji',
+    danger: true,
+  });
+  if (!ok) return;
+  od = null;
+  odState = newSyncState();
+  for (const k of ['od', 'odSync', 'odRenewAt']) try { localStorage.removeItem(k); } catch { /* ignore */ }
+  setOdStatus('');
+  toast('OneDrive je odspojen');
+}
+
 /* ---------------- Events ---------------- */
 
 // home
@@ -2498,6 +3408,7 @@ const bodyEl = $('body');
 bodyEl.addEventListener('input', e => {
   // a new checklist item should start unchecked
   if (e.inputType === 'insertParagraph') selectionElement()?.closest('li')?.removeAttribute('data-checked');
+  if ((e.inputType === 'insertText' || e.inputType === 'insertCompositionText') && !e.isComposing && /\s$/.test(e.data || '')) listShortcut();
   // clear leftover <br> so the placeholder shows again
   if (!bodyEl.textContent && !bodyEl.querySelector('img,li')) bodyEl.innerHTML = '';
   markDirty();
@@ -2513,6 +3424,18 @@ bodyEl.addEventListener('click', e => {
   if (li.dataset.checked === 'true') li.removeAttribute('data-checked');
   else li.dataset.checked = 'true';
   markDirty();
+});
+
+// Backspace at the start of a list item (beforeinput also works with phone keyboards, keydown often does not)
+bodyEl.addEventListener('beforeinput', e => {
+  if (e.inputType === 'deleteContentBackward') backspaceInList(e);
+});
+// laptop: Tab / Shift+Tab move list items a level deeper / back
+bodyEl.addEventListener('keydown', e => {
+  if (e.key !== 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (!selectionElement()?.closest('li')) return;
+  e.preventDefault();
+  indentList(!e.shiftKey);
 });
 
 // paste as plain text (keeps notes clean)
@@ -2549,9 +3472,12 @@ $('imgInput').addEventListener('change', async e => {
 document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'hidden') {
     hiddenAt = Date.now();
-    flushSave();
+    await flushSave();
+    if (odTimer) odSync();              // changes waiting for OneDrive go now
     return;
   }
+  // back in the app: look for changes from other devices
+  if (odConnected() && !odMaybeRenew(false) && Date.now() - odState.last > 20000) odSync(true);
   if (Date.now() - hiddenAt <= LOCK_AFTER_MS) return;
   if (view === 'editor' && currentKey) await back();
   if (openFolderId) {
@@ -2623,10 +3549,17 @@ async function migrateFolders() {
   // ask the browser not to auto-delete our data when storage is low
   navigator.storage?.persist?.().catch(() => {});
   await migrateFolders();
+  await odHandleRedirect();            // coming back from the Microsoft sign-in page
   history.replaceState({ depth: 0 }, '');
   show('home');
   await render();
   await receiveShared();
+  // OneDrive: renew the sign-in if it runs out soon, otherwise sync now and then every minute while open
+  if (odConnected() && !odMaybeRenew(true)) {
+    if (od.needsLogin) setOdStatus('login'); else odSync();
+  }
+  setInterval(() => { if (document.visibilityState === 'visible') odSync(true); }, OD_POLL);
+  window.addEventListener('online', () => odSync());
   try {
     if (sessionStorage.getItem('justUpdated')) {
       sessionStorage.removeItem('justUpdated');
