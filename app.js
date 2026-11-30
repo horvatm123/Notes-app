@@ -635,7 +635,7 @@ function setFilter(f) {
   if (f !== filter) {
     animateList = true;
     // leaving an unlocked "locked folder" forgets its key
-    if (openFolderId && f !== openFolderId) { openFolderId = null; folderKey = null; }
+    if (openFolderId && f !== openFolderId) closeOpenFolder();
   }
   filter = f;
 }
@@ -669,6 +669,39 @@ async function loadFolders(notes) {
   const act = new Map(list.map(f => [f.id, folderActivity(f, notes)]));
   folders = list.sort((a, b) => act.get(b.id) - act.get(a.id) || a.name.localeCompare(b.name, 'hr'));
   return notes;
+}
+
+/* An opened locked folder shows its notes readable, like any other folder (v1.6.0).
+   They are decrypted only in memory and forgotten as soon as the folder is closed. */
+const openedPlain = new Map();     // note id -> { iv, html, body }
+
+function closeOpenFolder() {
+  openFolderId = null;
+  folderKey = null;
+  for (const id of openedPlain.keys()) { thumbCache.delete(id); wordCache.delete(id); }
+  openedPlain.clear();
+}
+
+// display copies of the notes: locked notes of the opened folder get their text (shown: true)
+async function withOpenedText(notes) {
+  if (!openFolderId || !folderKey) return notes;
+  const key = folderKey;
+  return Promise.all(notes.map(async n => {
+    if (!n.locked || n.folderId !== openFolderId || !n.enc) return n;
+    const iv = toB64(new Uint8Array(n.enc.iv));       // a new IV on every save: same IV = same content
+    let c = openedPlain.get(n.id);
+    if (!c || c.iv !== iv) {
+      try {
+        const d = await decryptJSON(key, n.enc);
+        c = { iv, html: d.html || '', body: d.body || '' };
+      } catch { return n; }
+      if (key !== folderKey) return n;               // the folder was closed meanwhile
+      openedPlain.set(n.id, c);
+      thumbCache.delete(n.id);
+      wordCache.delete(n.id);
+    }
+    return { ...n, html: c.html, body: c.body, images: countImages(c.html), shown: true };
+  }));
 }
 
 // notes of a locked folder stay hidden (also in "Sve" and in search) until the folder is opened with the PIN
@@ -753,7 +786,8 @@ async function render() {
   if (filter !== 'all' && filter !== 'home' && (!folderById(filter) || folderHidden(filter))) setFilter('home');
   renderHeader();
 
-  let notes = all.filter(n => !folderHidden(n.folderId));
+  let notes = await withOpenedText(all.filter(n => !folderHidden(n.folderId)));
+  if (seq !== renderSeq) return;
   const q = searchOpen ? query.trim() : '';
   let scores = null;
   if (q) {                                    // search covers all folders
@@ -847,7 +881,7 @@ function listCard(n, showFolder) {
   const t = el('b', null, n.title || 'Bez naslova');
   if (n.pinned) t.prepend(pinMark());
   card.append(t);
-  if (n.locked) {
+  if (n.locked && !n.shown) {
     const p = el('div', 'preview locked');
     p.innerHTML = icon('lock');
     p.append('Zaključano');
@@ -897,7 +931,7 @@ const thumbObserver = new IntersectionObserver(entries => {
 function gridCard(n, showFolder) {
   const [card, f] = noteCard(n);
   const th = el('div', 'thumb rich');
-  if (n.locked) {
+  if (n.locked && !n.shown) {
     th.classList.add('locked');
     th.innerHTML = icon('lock');
   } else {
@@ -1123,9 +1157,10 @@ function wordScore(q, w) {
 const wordCache = new Map();
 function noteWords(n) {
   const c = wordCache.get(n.id);
-  if (c && c.u === n.updated && c.l === !!n.locked) return c;
-  const v = { u: n.updated, l: !!n.locked, title: [...new Set(words(n.title))],
-    body: n.locked ? [] : [...new Set(words(n.body))], ntitle: norm(n.title) };
+  const hidden = !!n.locked && !n.shown;
+  if (c && c.u === n.updated && c.l === hidden) return c;
+  const v = { u: n.updated, l: hidden, title: [...new Set(words(n.title))],
+    body: hidden ? [] : [...new Set(words(n.body))], ntitle: norm(n.title) };
   wordCache.set(n.id, v);
   return v;
 }
@@ -1454,8 +1489,7 @@ async function unlockFolder(f) {
     for (const n of updated) t.objectStore('notes').put(n);
     t.objectStore('folders').put(folder);
   });
-  openFolderId = null;
-  folderKey = null;
+  closeOpenFolder();
   toast('Mapa je otključana');
   render();
 }
@@ -3482,8 +3516,7 @@ document.addEventListener('visibilitychange', async () => {
   if (view === 'editor' && currentKey) await back();
   if (openFolderId) {
     while (layers.length) await back();      // close sheets etc. on top of the folder
-    openFolderId = null;
-    folderKey = null;
+    closeOpenFolder();
     render();
   }
 });

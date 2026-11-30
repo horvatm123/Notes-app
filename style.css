@@ -326,7 +326,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: linear-gradient(transparent, var(--card));
 }
 .thumb.locked { display: grid; place-items: center; color: var(--muted); }
-.thumb.locked::after { display: none; }
+.thumb.locked::before, .thumb.locked::after { display: none; }   /* no space kept for ⋮: the lock stays centered */
 .thumb.locked svg { width: 34px; height: 34px; }
 .thumb.empty-thumb { color: var(--muted); }
 .mode-grid .name {
