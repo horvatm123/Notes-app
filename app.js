@@ -31,7 +31,7 @@ const STYLE_VALUES = {
   'data-u': new Set(UL_COLORS.map(c => c[0])),
   'data-fs': new Set(['s', 'l', 'xl']),
 };
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.7.1';
 const MAX_IMG = 1280;          // longest image side in px after resizing
 const SAVE_DELAY = 500;        // ms of inactivity before autosave
 const KDF_ITERATIONS = 600000; // PBKDF2 rounds: makes PIN guessing slow
@@ -2841,7 +2841,7 @@ async function insertImage(file) {
    one listing of the folder shows what changed elsewhere; a fingerprint of each local note shows what changed here.
    If the same note changed on two devices, the newer edit wins. */
 
-const GD_CLIENT_ID = '';          // "Client ID" of the OAuth client in Google Cloud (README); until then pasted in the app
+const GD_CLIENT_ID = '615336598398-p09ih54fbdod9gqiilbldn5ocouu5v0o.apps.googleusercontent.com';   // OAuth client (Google Cloud project "Biljeske")
 const GD_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GD_TOKEN = 'https://oauth2.googleapis.com/token';
 const GD_SCOPE_DRIVE = 'https://www.googleapis.com/auth/drive.appdata';
@@ -3302,7 +3302,9 @@ function openCloudSheet() {
 
     if (!gdClientId() || !gdSecret()) {
       // the OAuth client is made once in Google Cloud (README); its ID and secret are pasted here
-      box.append(el('p', null, 'Za povezivanje trebaju ID klijenta (Client ID) i tajna klijenta (Client secret) iz Google Clouda. Upute su u README-u na GitHubu.'));
+      box.append(el('p', null, GD_CLIENT_ID
+        ? 'Za povezivanje upiši tajnu klijenta (Client secret) iz Google Clouda. Upisuje se jednom na svakom uređaju.'
+        : 'Za povezivanje trebaju ID klijenta (Client ID) i tajna klijenta (Client secret) iz Google Clouda. Upute su u README-u na GitHubu.'));
       const id = el('input');
       id.placeholder = 'Client ID (…apps.googleusercontent.com)';
       id.value = gdClientId();
@@ -3324,7 +3326,8 @@ function openCloudSheet() {
       };
       const actions = el('div', 'actions');
       actions.append(ok);
-      box.append(id, secret, err, actions);
+      if (GD_CLIENT_ID) box.append(secret, err, actions);     // the ID is built in, only the secret is needed
+      else box.append(id, secret, err, actions);
     } else if (!cloud?.refresh) {
       box.append(el('p', null, 'Bilješke i mape spremaju se u skriveni dio tvog Google Drivea koji vidi samo ova aplikacija, ' +
         'i ostaju iste na mobitelu i laptopu. Zaključane bilješke ostaju šifrirane i na Driveu.'));

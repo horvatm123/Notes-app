@@ -1,6 +1,6 @@
 # Bilješke (Notes-app)
 
-Private notes app for personal, day-to-day use. Version **1.7.0**.
+Private notes app for personal, day-to-day use. Version **1.7.1**.
 
 Live: https://horvatm123.github.io/Notes-app/
 
@@ -46,7 +46,8 @@ It is an installable web app (PWA). Notes are stored on the device, in the brows
    - Authorized redirect URIs: `https://horvatm123.github.io/Notes-app/` (for testing also `http://localhost:8000/`)
    - copy the **Client ID** and **Client secret** (the secret is shown only now)
 6. *Audience* → **Publish app** (In production). In *Testing* Google ends the sign-in after 7 days.
-7. In the app: ☰ → Google Drive → paste both → *Poveži Google Drive*
+7. Put the Client ID into `GD_CLIENT_ID` in `app.js` (done: project `Biljeske`)
+8. In the app: ☰ → Google Drive → paste the Client secret → *Poveži Google Drive*
 
 The secret is stored only on the device (not in this repository); it has to be pasted once on every device.
 
