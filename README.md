@@ -1,10 +1,10 @@
 # Bilješke (Notes-app)
 
-Private notes app for personal, day-to-day use. Version **1.6.0**.
+Private notes app for personal, day-to-day use. Version **1.7.0**.
 
 Live: https://horvatm123.github.io/Notes-app/
 
-It is an installable web app (PWA). Notes are stored on the device, in the browser's database (IndexedDB). Optionally they are synced through the user's own **OneDrive** (see below); there is no other server, this repository contains only the app code.
+It is an installable web app (PWA). Notes are stored on the device, in the browser's database (IndexedDB). Optionally they are synced through the user's own **Google Drive** (see below); there is no other server, this repository contains only the app code.
 
 ## Install on a phone
 - **Android (Chrome):** open the link → ⋮ → *Install app* / *Add to home screen*
@@ -25,36 +25,37 @@ It is an installable web app (PWA). Notes are stored on the device, in the brows
 - **Locked notes:** 6-digit PIN; AES-256-GCM, key from the PIN with PBKDF2 (600 000 rounds). Titles stay visible. A forgotten PIN cannot be recovered.
 - **Backup:** ☰ → *Izvezi kopiju*: to Google Drive (share sheet) or to the device, optionally encrypted with the PIN. *Uvezi* merges it back (newer version of a note wins)
 - **Import from other apps:** Google Keep (Takeout `.zip` or `.json`), `.txt`/`.md` files, and *Share → Bilješke* from any app (share target)
-- **OneDrive sync (☰ → OneDrive):** notes and folders are kept the same on all devices through the folder `Apps/Bilješke` in your OneDrive; works offline and catches up later; if the same note was changed on two devices, the newer edit wins; locked notes stay encrypted on OneDrive (all devices take over the same PIN)
+- **Google Drive sync (☰ → Google Drive):** notes and folders are kept the same on all devices through the app's hidden folder on your Google Drive; works offline and catches up later; if the same note was changed on two devices, the newer edit wins; locked notes stay encrypted on Drive (all devices take over the same PIN); an opened locked folder shows its notes readable
 - Works offline, animations respect the system "reduce motion" setting, updates itself when a new version is published
 
-## OneDrive sync
+## Google Drive sync
 
 ### How it works
-- Sign-in: Microsoft identity platform, OAuth 2.0 authorization code flow with PKCE, directly from the browser (no server, no secret). Permission: `Files.ReadWrite` (+ `offline_access`, `openid`, `profile`).
-- On OneDrive: `Apps/Bilješke/index.json` (all notes/folders with a revision code; deleted ones are kept for 60 days so deletes reach every device), `notes/<id>.json`, `folders/<id>.json`.
-- A sync runs a few seconds after every change, when the app is opened or comes back to the screen, and every minute while it is open (then it first only checks whether `index.json` changed). `index.json` is written with `If-Match`, so two devices syncing at the same time cannot overwrite each other.
-- Microsoft limits the sign-in of a browser app to 24 hours. After that the app renews it with a quick trip to the Microsoft page (no typing while you are still signed in there); if that is not possible, ☰ → OneDrive shows *Prijavi se ponovno*.
+- Sign-in: Google OAuth 2.0 authorization code flow with PKCE, directly from the browser (no server). Permission: only `drive.appdata` (the app's own hidden folder; it cannot see any other file) plus `openid email`.
+- Files in the hidden folder (`appDataFolder`): `n_<id>.json` (one note), `f_<id>.json` (one folder), `lock.json` (PIN check). Labels on each file (`appProperties`): `u` last edit, `d` deleted at (a deleted note keeps an empty marker file for 60 days so the delete reaches every device), `l` locked.
+- Drive's file `version` grows with every change: a device remembers the versions it saw (changes elsewhere) and a fingerprint of each local note (changes here).
+- A sync runs a few seconds after every change, when the app is opened or comes back to the screen, and every minute while it is open (then only one listing request if nothing changed).
 
-### One-time setup: app registration (Microsoft Entra)
-The app needs an *Application (client) ID*. Microsoft only allows registrations inside a directory (tenant), so use one of:
-a school/work Microsoft 365 account that is allowed to register apps, or a personal account with a free Azure/Entra directory.
+### One-time setup (Google Cloud, free, no card)
+1. https://console.cloud.google.com → create a project `Biljeske`
+2. *APIs & Services → Library* → **Google Drive API** → *Enable*
+3. *Google Auth Platform → Get started*: app name `Bilješke`, your e-mail, audience **External**
+4. *Data access → Add or remove scopes*: `.../auth/drive.appdata` (non-sensitive, no verification needed)
+5. *Clients → Create client* → **Web application**
+   - Authorized JavaScript origins: `https://horvatm123.github.io` (for testing also `http://localhost:8000`)
+   - Authorized redirect URIs: `https://horvatm123.github.io/Notes-app/` (for testing also `http://localhost:8000/`)
+   - copy the **Client ID** and **Client secret** (the secret is shown only now)
+6. *Audience* → **Publish app** (In production). In *Testing* Google ends the sign-in after 7 days.
+7. In the app: ☰ → Google Drive → paste both → *Poveži Google Drive*
 
-1. Open https://entra.microsoft.com → **App registrations** → **New registration**
-2. Name: `Bilješke`; Supported account types: **Accounts in any organizational directory and personal Microsoft accounts**
-3. Redirect URI: platform **Single-page application (SPA)**, URI `https://horvatm123.github.io/Notes-app/`
-   (for testing on a computer also add `http://localhost:8000/` under *Authentication*)
-4. **Register**, then copy **Application (client) ID**
-5. In the app: ☰ → OneDrive → paste the ID → *Poveži OneDrive*. (Once the ID is put into `OD_CLIENT_ID` in `app.js`, this step disappears.)
-
-A personal OneDrive is the simplest. A school/work account also works if its organization allows users to consent to `Files.ReadWrite`.
+The secret is stored only on the device (not in this repository); it has to be pasted once on every device.
 
 ## Files
 | File | Purpose |
 |---|---|
 | `index.html` | markup |
 | `style.css` | look, themes, animations |
-| `app.js` | logic: database, list, search, editor, lists, locking, settings, backup, import, OneDrive sync |
+| `app.js` | logic: database, list, search, editor, lists, locking, settings, backup, import, Google Drive sync |
 | `sw.js` | service worker (offline cache, updates) |
 | `manifest.webmanifest`, `icons/` | install info, share target |
 | `fonts/` | DM Sans and Source Serif 4 (SIL Open Font License, see `fonts/OFL-*.txt`) |

@@ -710,16 +710,16 @@ button.danger-fill { background: var(--danger); color: #fff; }
   box-shadow: 0 4px 12px color-mix(in srgb, var(--danger) 30%, transparent);
 }
 .wide-btn svg { width: 19px; height: 19px; }
-/* OneDrive (v1.6.0) */
-.od-sheet .wide-btn { box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 30%, transparent); margin-bottom: 6px; }
-.od-head { display: flex; align-items: center; gap: 10px; }
-.od-head svg { color: var(--accent); width: 26px; height: 26px; }
-.od-info { border: 1px solid var(--line); border-radius: 14px; padding: 0 14px; margin: 6px 0 10px; }
-.od-line { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 11px 0; }
-.od-line + .od-line { border-top: 1px solid var(--line); }
-.od-line span { color: var(--muted); flex: none; }
-.od-line b { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
-.od-warn { color: var(--danger); }
+/* Google Drive sync (v1.7.0) */
+.cloud-sheet .wide-btn { box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 30%, transparent); margin-bottom: 6px; }
+.cloud-head { display: flex; align-items: center; gap: 10px; }
+.cloud-head svg { color: var(--accent); width: 26px; height: 26px; }
+.cloud-info { border: 1px solid var(--line); border-radius: 14px; padding: 0 14px; margin: 6px 0 10px; }
+.cloud-line { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 11px 0; }
+.cloud-line + .cloud-line { border-top: 1px solid var(--line); }
+.cloud-line span { color: var(--muted); flex: none; }
+.cloud-line b { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+.cloud-warn { color: var(--danger); }
 .count.warn { color: var(--danger); }
 
 .drawer-sub { margin: 22px 12px 4px; font-size: .78rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }

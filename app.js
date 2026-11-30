@@ -31,7 +31,7 @@ const STYLE_VALUES = {
   'data-u': new Set(UL_COLORS.map(c => c[0])),
   'data-fs': new Set(['s', 'l', 'xl']),
 };
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const MAX_IMG = 1280;          // longest image side in px after resizing
 const SAVE_DELAY = 500;        // ms of inactivity before autosave
 const KDF_ITERATIONS = 600000; // PBKDF2 rounds: makes PIN guessing slow
@@ -164,9 +164,9 @@ const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); 
 const store = (s, mode) => db.transaction(s, mode).objectStore(s);
 const getAll = s => req(store(s, 'readonly').getAll());
 const getOne = (s, id) => req(store(s, 'readonly').get(id));
-// every change on this device is also sent to OneDrive a few seconds later (if connected)
-const put = (s, o) => req(store(s, 'readwrite').put(o)).then(r => (odSoon(), r));
-const del = (s, id) => req(store(s, 'readwrite').delete(id)).then(r => (odSoon(), r));
+// every change on this device is also sent to Google Drive a few seconds later (if connected)
+const put = (s, o) => req(store(s, 'readwrite').put(o)).then(r => (syncSoon(), r));
+const del = (s, id) => req(store(s, 'readwrite').delete(id)).then(r => (syncSoon(), r));
 
 async function updateNote(id, patch) {
   const n = await getOne('notes', id);
@@ -1245,18 +1245,18 @@ async function openDrawer() {
   box.append(el('h4', 'drawer-sub', 'Aplikacija'));
   const set = row(false);
   set.append(pickBtn('settings', 'Postavke', null, closeThen(openSettings)));
-  const cloud = row(false);
-  cloud.append(pickBtn('cloud', 'OneDrive', null, closeThen(openOneDriveSheet)));
-  const cs = el('span', 'count od-status', odStatusText());
-  cloud.querySelector('.pick').append(cs);
-  if (od?.needsLogin || odState.lockConflict) cs.classList.add('warn');
+  const cloudRow = row(false);
+  cloudRow.append(pickBtn('cloud', 'Google Drive', null, closeThen(openCloudSheet)));
+  const cs = el('span', 'count sync-status', syncStatusText());
+  cloudRow.querySelector('.pick').append(cs);
+  if (cloud?.needsLogin || syncState.lockConflict || syncStatus === 'error') cs.classList.add('warn');
   const last = Number(loadPref('lastBackup', 0));
   const exp = row(false);
   exp.append(pickBtn('download', 'Izvezi kopiju', null, closeThen(() => openExportSheet())));
   exp.querySelector('.pick').append(el('span', 'count', last ? formatDay(last) : 'nikad'));
   const imp = row(false);
   imp.append(pickBtn('upload', 'Uvezi', null, closeThen(openImportSheet)));
-  box.append(set, cloud, exp, imp, el('p', 'version', 'Bilješke · verzija ' + APP_VERSION));
+  box.append(set, cloudRow, exp, imp, el('p', 'version', 'Bilješke · verzija ' + APP_VERSION));
 
   drawerOpen = true;
   $('drawer').classList.add('open');
@@ -1442,7 +1442,7 @@ function runTransaction(stores, fill) {
   return new Promise((res, rej) => {
     const t = db.transaction(stores, 'readwrite');
     fill(t);
-    t.oncomplete = () => { odSoon(); res(); };
+    t.oncomplete = () => { syncSoon(); res(); };
     t.onerror = () => rej(t.error);
   });
 }
@@ -2016,7 +2016,7 @@ async function importForeign(found) {
 }
 
 // own backup file (already parsed)
-// A folder / note from outside (a backup or OneDrive) with only the fields the app knows, checked and cleaned
+// A folder / note from outside (a backup or Google Drive) with only the fields the app knows, checked and cleaned
 function cleanFolder(f) {
   if (!f || typeof f.id !== 'string' || typeof f.name !== 'string') return null;
   const color = OLD_COLORS.includes(f.color) ? COLORS[OLD_COLORS.indexOf(f.color)]
@@ -2828,245 +2828,219 @@ async function insertImage(file) {
   markDirty();
 }
 
-/* ---------------- OneDrive sync (v1.6.0) ----------------
-   Notes and folders are copied to the user's OneDrive (folder Apps/Bilješke) and kept the same on every device.
-   Login: Microsoft identity platform, OAuth 2.0 "authorization code" flow with PKCE – no server and no secret,
-   the app talks to Microsoft directly. Files on OneDrive:
-     index.json          every note and folder with a revision code (deleted ones too, so a delete reaches the other devices)
-     notes/<id>.json     one note (a locked note stays encrypted, exactly as it is on the device)
-     folders/<id>.json   one folder
-   One sync: read index.json → compare it with what this device saw last time (revision codes) and with a fingerprint
-   of every local note → download what changed elsewhere, upload what changed here → write index.json, but only if
-   no other device wrote it in the meantime (If-Match); otherwise start again. If the same note changed on two devices,
-   the newer edit wins. */
+/* ---------------- Google Drive sync (v1.7.0) ----------------
+   Notes and folders are copied to the user's Google Drive and kept the same on every device.
+   Login: Google OAuth 2.0 "authorization code" flow with PKCE, straight from the browser (no server).
+   Permission: only drive.appdata = the app's own hidden folder on Drive ("appDataFolder"). The app cannot see
+   any other file, and its files do not clutter "My Drive".
+   Files: n_<id>.json (one note; a locked note stays encrypted, exactly as on the device), f_<id>.json (one folder),
+   lock.json (PIN check, so every device uses the same PIN). Every file has small labels (appProperties):
+   u = last edit, d = deleted at (a deleted note keeps an empty file for 60 days as a marker, so the delete
+   reaches every device), l = locked.
+   Drive gives each file a version number that grows with every change. A device remembers the versions it saw, so
+   one listing of the folder shows what changed elsewhere; a fingerprint of each local note shows what changed here.
+   If the same note changed on two devices, the newer edit wins. */
 
-const OD_CLIENT_ID = '';          // "Application (client) ID" of the app registration in Microsoft Entra (README)
-const OD_AUTH = 'https://login.microsoftonline.com/common/oauth2/v2.0';
-const OD_SCOPES = 'openid profile offline_access Files.ReadWrite';
-const OD_GRAPH = 'https://graph.microsoft.com/v1.0';
-const OD_DIR = ['Apps', 'Bilješke'];
-const OD_KEEP_DELETED = 60 * 864e5;    // deleted notes are remembered in index.json for 60 days
-const OD_POLL = 60000;                 // while the app is open, look for changes from other devices every minute
+const GD_CLIENT_ID = '';          // "Client ID" of the OAuth client in Google Cloud (README); until then pasted in the app
+const GD_AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GD_TOKEN = 'https://oauth2.googleapis.com/token';
+const GD_SCOPE_DRIVE = 'https://www.googleapis.com/auth/drive.appdata';
+const GD_SCOPES = 'openid email ' + GD_SCOPE_DRIVE;
+const GD_API = 'https://www.googleapis.com/drive/v3';
+const GD_UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
+const KEEP_DELETED = 60 * 864e5;       // deleted notes are remembered for 60 days
+const CLOUD_POLL = 60000;              // while the app is open, look for changes from other devices every minute
 
 function loadJSON(key, def) {
   try { return JSON.parse(loadPref(key, '')) ?? def; } catch { return def; }
 }
-const odClientId = () => OD_CLIENT_ID || loadPref('odClientId', '');
-const odRedirect = () => location.origin + location.pathname.replace(/index\.html$/, '');
-const newSyncState = () => ({ items: {}, last: 0, ready: false, lockConflict: false });
+const gdClientId = () => GD_CLIENT_ID || loadPref('gdClientId', '');
+const gdSecret = () => loadPref('gdSecret', '');
+const cloudRedirect = () => location.origin + location.pathname.replace(/index\.html$/, '');
+const newSyncState = () => ({ items: {}, last: 0, sig: '', lockR: '', lockId: null, lockConflict: false });
 
-let od = loadJSON('od', null);         // login: { refresh, access, exp, rtExp, user, needsLogin }
-let odState = loadJSON('odSync', null) || newSyncState();
-let odBusy = false, odAgain = false, odTimer = null;
-let odDirty = true;                    // something changed here since the last sync
-let odStatus = '';                     // '' | sync | ok | offline | login | error
-const odConnected = () => !!(od?.refresh && odClientId());
-const saveOd = () => savePref('od', JSON.stringify(od));
-const saveOdState = () => savePref('odSync', JSON.stringify(odState));
+let cloud = loadJSON('cloud', null);       // login: { refresh, access, exp, user, needsLogin }
+let syncState = loadJSON('cloudSync', null) || newSyncState();
+let syncBusy = false, syncAgain = false, syncTimer = null;
+let syncDirty = true;                      // something changed here since the last sync
+let syncStatus = '';                       // '' | sync | ok | offline | login | error
+const cloudConnected = () => !!(cloud?.refresh && gdClientId());
+const saveCloud = () => savePref('cloud', JSON.stringify(cloud));
+const saveSyncState = () => savePref('cloudSync', JSON.stringify(syncState));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function odError(code, msg) {
+function syncError(code, msg) {
   const e = new Error(msg || code);
   e.code = code;
   return e;
 }
 
 // any local change: sync a few seconds later (several quick changes go together)
-function odSoon(ms = 3000) {
-  odDirty = true;
-  if (!odConnected() || od.needsLogin) return;
-  clearTimeout(odTimer);
-  odTimer = setTimeout(odSync, ms);
+function syncSoon(ms = 3000) {
+  syncDirty = true;
+  if (!cloudConnected() || cloud.needsLogin) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(cloudSync, ms);
 }
 
 /* ---- login ---- */
 
 const b64url = bytes => toB64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-// goes to the Microsoft sign-in page and comes back with ?code=… (silent: no page, if still signed in there)
-async function odLogin(silent) {
+// goes to the Google sign-in page and comes back with ?code=…
+async function cloudLogin() {
   const verifier = b64url(crypto.getRandomValues(new Uint8Array(48)));
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', te.encode(verifier))));
   const state = b64url(crypto.getRandomValues(new Uint8Array(16)));
-  savePref('odAuth', JSON.stringify({ verifier, state, silent: !!silent }));
+  savePref('cloudAuth', JSON.stringify({ verifier, state }));
   const p = new URLSearchParams({
-    client_id: odClientId(), response_type: 'code', response_mode: 'query', redirect_uri: odRedirect(),
-    scope: OD_SCOPES, state, code_challenge: challenge, code_challenge_method: 'S256',
+    client_id: gdClientId(), redirect_uri: cloudRedirect(), response_type: 'code', scope: GD_SCOPES, state,
+    code_challenge: challenge, code_challenge_method: 'S256',
+    access_type: 'offline', prompt: 'consent',            // "offline" + consent: Google gives a lasting sign-in
   });
-  if (silent) {
-    p.set('prompt', 'none');
-    if (od?.user) p.set('login_hint', od.user);
-  } else {
-    p.set('prompt', 'select_account');
-  }
+  if (cloud?.user) p.set('login_hint', cloud.user);
   await flushSave();
-  location.assign(`${OD_AUTH}/authorize?${p}`);
+  location.assign(`${GD_AUTH}?${p}`);
 }
 
-async function odTokenRequest(params) {
-  const res = await fetch(`${OD_AUTH}/token`, {
+async function tokenRequest(params) {
+  const body = new URLSearchParams({ client_id: gdClientId(), ...params });
+  if (gdSecret()) body.set('client_secret', gdSecret());
+  const res = await fetch(GD_TOKEN, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ client_id: odClientId(), scope: OD_SCOPES, ...params }),
+    body,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw odError(data.error || 'token', data.error_description);
+  if (!res.ok) throw syncError(data.error || 'token', data.error_description);
   return data;
 }
 
-function odSaveTokens(t, fresh) {
-  let user = od?.user || '';
+function saveTokens(t) {
+  let user = cloud?.user || '';
   if (t.id_token) {
     try {
       const part = t.id_token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
       const c = JSON.parse(td.decode(fromB64(part + '='.repeat((4 - part.length % 4) % 4))));
-      user = c.preferred_username || c.email || c.name || user;
+      user = c.email || c.name || user;
     } catch { /* keep the old name */ }
   }
-  od = {
-    refresh: t.refresh_token || od?.refresh,
+  cloud = {
+    refresh: t.refresh_token || cloud?.refresh,
     access: t.access_token,
     exp: Date.now() + ((t.expires_in || 3600) - 120) * 1000,
-    // the sign-in of a web app is valid for 24 hours, then it has to be renewed on the Microsoft page
-    rtExp: fresh || !od?.rtExp ? Date.now() + 24 * 3600e3 : od.rtExp,
     user,
   };
-  saveOd();
+  saveCloud();
 }
 
-// back from the Microsoft page: ?code=…&state=… (or ?error=…)
-async function odHandleRedirect() {
+// back from the Google page: ?code=…&state=… (or ?error=…)
+async function cloudHandleRedirect() {
   const p = new URLSearchParams(location.search);
   if (!p.has('state') || !(p.has('code') || p.has('error'))) return;
   history.replaceState(null, '', location.pathname);       // clean address
-  const auth = loadJSON('odAuth', null);
-  try { localStorage.removeItem('odAuth'); } catch { /* ignore */ }
+  const auth = loadJSON('cloudAuth', null);
+  try { localStorage.removeItem('cloudAuth'); } catch { /* ignore */ }
   if (!auth || auth.state !== p.get('state')) return;
   if (p.has('error')) {
-    if (auth.silent) {
-      if (od) { od.needsLogin = true; saveOd(); }
-      odStatus = 'login';
-    } else if (p.get('error') !== 'access_denied') {
-      toast('Prijava u OneDrive nije uspjela');
-    }
+    if (p.get('error') !== 'access_denied') toast('Prijava u Google nije uspjela');
     return;
   }
-  const before = od?.user;
+  // Google lets the user untick the Drive permission on its page
+  if (p.has('scope') && !p.get('scope').split(' ').includes(GD_SCOPE_DRIVE)) {
+    toast('Za sinkronizaciju označi pristup Google Driveu pri prijavi');
+    return;
+  }
+  const before = cloud?.user;
   try {
-    const t = await odTokenRequest({
-      grant_type: 'authorization_code', code: p.get('code'), redirect_uri: odRedirect(), code_verifier: auth.verifier,
+    const t = await tokenRequest({
+      grant_type: 'authorization_code', code: p.get('code'), redirect_uri: cloudRedirect(), code_verifier: auth.verifier,
     });
-    odSaveTokens(t, true);
-  } catch {
-    toast('Prijava u OneDrive nije uspjela');
+    if (!t.refresh_token && !cloud?.refresh) throw syncError('norefresh');
+    saveTokens(t);
+  } catch (e) {
+    console.warn('Google login:', e);
+    toast('Prijava u Google nije uspjela');
     return;
   }
-  // another account = another OneDrive: start comparing from zero
-  if (!before || before !== od.user) {
-    odState = newSyncState();
-    saveOdState();
+  // another account = another Drive: start comparing from zero
+  if (!before || before !== cloud.user) {
+    syncState = newSyncState();
+    saveSyncState();
   }
-  if (!auth.silent) toast('OneDrive je povezan');
+  toast('Google Drive je povezan');
 }
 
-async function odToken() {
-  if (!od?.refresh || od.needsLogin) throw odError('login');
-  if (od.access && Date.now() < od.exp) return od.access;
+async function accessToken() {
+  if (!cloud?.refresh || cloud.needsLogin) throw syncError('login');
+  if (cloud.access && Date.now() < cloud.exp) return cloud.access;
   try {
-    odSaveTokens(await odTokenRequest({ grant_type: 'refresh_token', refresh_token: od.refresh }), false);
-    return od.access;
+    saveTokens(await tokenRequest({ grant_type: 'refresh_token', refresh_token: cloud.refresh }));
+    return cloud.access;
   } catch (e) {
-    if (e.code === 'invalid_grant' || e.code === 'interaction_required' || e.code === 'login_required') {
-      od.needsLogin = true;
-      od.access = null;
-      saveOd();
-      throw odError('login');
+    if (e.code === 'invalid_grant' || e.code === 'unauthorized_client') {
+      cloud.needsLogin = true;
+      cloud.access = null;
+      saveCloud();
+      throw syncError('login');
     }
     throw e;
   }
 }
 
-// When the 24-hour sign-in runs out, it is renewed with a quick trip to the Microsoft page (no typing if still
-// signed in there). Only from the list, with nothing open, at most every 10 minutes.
-function odMaybeRenew(atStart) {
-  if (!odConnected() || !navigator.onLine || view !== 'home' || layers.length || current) return false;
-  const due = od.needsLogin || (atStart && Date.now() > (od.rtExp || 0) - 2 * 3600e3);
-  if (!due || Date.now() - Number(loadPref('odRenewAt', 0)) < 10 * 60000) return false;
-  savePref('odRenewAt', String(Date.now()));
-  odLogin(true);
-  return true;
-}
+/* ---- Drive files ---- */
 
-/* ---- OneDrive files (Microsoft Graph) ---- */
-
-const odPath = (...parts) => '/me/drive/root:/' + [...OD_DIR, ...parts].map(encodeURIComponent).join('/') + ':';
-
-async function graph(path, opts = {}, retry = 2) {
-  const token = await odToken();
-  const res = await fetch(path.startsWith('http') ? path : OD_GRAPH + path,
-    { ...opts, headers: { Authorization: 'Bearer ' + token, ...opts.headers } });
-  if (res.status === 401 && retry) { od.exp = 0; return graph(path, opts, retry - 1); }
-  if ((res.status === 429 || res.status >= 500) && retry) {     // busy: wait a little and try again
-    await sleep(Math.min(20, Number(res.headers.get('Retry-After')) || 2) * 1000);
-    return graph(path, opts, retry - 1);
+async function gapi(url, opts = {}, retry = 2) {
+  const token = await accessToken();
+  const res = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + token, ...opts.headers } });
+  if (res.status === 401 && retry) { cloud.exp = 0; return gapi(url, opts, retry - 1); }
+  if ((res.status === 429 || res.status === 403 || res.status >= 500) && retry) {   // busy / rate limit: wait, try again
+    if (res.status === 403 && !/rate|quota/i.test(await res.clone().text())) return res;
+    await sleep((3 - retry) * 1500);
+    return gapi(url, opts, retry - 1);
   }
   return res;
 }
-const httpError = res => odError('http', 'OneDrive ' + res.status);
+const httpError = res => syncError('http', 'Google Drive ' + res.status);
 
-// file info (eTag, download link), or null if the file does not exist
-async function odInfo(...parts) {
-  const res = await graph(odPath(...parts));
+// every file in the app's folder: { id, name, version, appProperties }
+async function gdList() {
+  const files = [];
+  let page = '';
+  do {
+    const q = new URLSearchParams({ spaces: 'appDataFolder', pageSize: '1000', fields: 'nextPageToken,files(id,name,version,appProperties)' });
+    if (page) q.set('pageToken', page);
+    const res = await gapi(`${GD_API}/files?${q}`);
+    if (!res.ok) throw httpError(res);
+    const d = await res.json();
+    files.push(...(d.files || []));
+    page = d.nextPageToken;
+  } while (page);
+  return files;
+}
+
+async function gdDownload(id) {
+  const res = await gapi(`${GD_API}/files/${encodeURIComponent(id)}?alt=media`);
   if (res.status === 404) return null;
+  if (!res.ok) throw httpError(res);
+  return res.text();
+}
+
+// new file (no id) or new content for an existing one; returns { id, version }
+async function gdUpload(id, name, text, props) {
+  const meta = id ? { appProperties: props } : { name, parents: ['appDataFolder'], appProperties: props };
+  const b = 'b' + crypto.randomUUID().replace(/-/g, '');
+  const body = `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n` +
+    `--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${text}\r\n--${b}--`;
+  const url = `${GD_UPLOAD}/files${id ? '/' + encodeURIComponent(id) : ''}?uploadType=multipart&fields=id,version`;
+  const res = await gapi(url, { method: id ? 'PATCH' : 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + b }, body });
   if (!res.ok) throw httpError(res);
   return res.json();
 }
 
-// file content and its eTag, or null if the file does not exist
-async function odRead(...parts) {
-  return odFetch(await odInfo(...parts));
-}
-async function odFetch(meta) {
-  if (!meta) return null;
-  const file = await fetch(meta['@microsoft.graph.downloadUrl']);    // short-lived link, no login needed
-  if (!file.ok) throw httpError(file);
-  return { etag: meta.eTag, text: await file.text() };
-}
-
-// ifMatch: eTag = only if nobody changed the file, null = only if it does not exist yet; false = changed meanwhile
-async function odWrite(parts, text, ifMatch) {
-  let url = odPath(...parts) + '/content';
-  const headers = { 'Content-Type': 'application/json' };
-  if (ifMatch) headers['If-Match'] = ifMatch;
-  else if (ifMatch === null) url += '?@microsoft.graph.conflictBehavior=fail';
-  const res = await graph(url, { method: 'PUT', headers, body: text });
-  if (res.status === 412 || res.status === 409) return false;
-  if (!res.ok) throw httpError(res);
-  return (await res.json()).eTag || true;
-}
-
-async function odDelete(...parts) {
-  const res = await graph(odPath(...parts), { method: 'DELETE' });
+async function gdDelete(id) {
+  const res = await gapi(`${GD_API}/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok && res.status !== 404) throw httpError(res);
-}
-
-async function odEnsureFolders() {
-  if (odState.ready) return;
-  const make = async (parent, name) => {
-    const url = parent.length ? '/me/drive/root:/' + parent.map(encodeURIComponent).join('/') + ':/children' : '/me/drive/root/children';
-    const res = await graph(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }),
-    });
-    if (!res.ok && res.status !== 409) throw httpError(res);      // 409: it is already there
-  };
-  await make([], OD_DIR[0]);
-  await make([OD_DIR[0]], OD_DIR[1]);
-  await make(OD_DIR, 'notes');
-  await make(OD_DIR, 'folders');
-  odState.ready = true;
-  saveOdState();
 }
 
 // runs `fn` for every item, a few at a time
@@ -3080,12 +3054,13 @@ async function inParallel(list, fn, n = 4) {
 /* ---- sync ---- */
 
 async function fingerprint(rec) {
-  const buf = await crypto.subtle.digest('SHA-256', te.encode(JSON.stringify(rec, backupReplacer)));
+  const s = typeof rec === 'string' ? rec : JSON.stringify(rec, backupReplacer);
+  const buf = await crypto.subtle.digest('SHA-256', te.encode(s));
   return toB64(new Uint8Array(buf, 0, 15));
 }
 const lockIdOf = l => (l && l.kind === 'pin' && l.salt ? toB64(new Uint8Array(l.salt)) : null);
-const newRev = () => crypto.randomUUID().slice(0, 8);
-const fileOf = key => [key[0] === 'n' ? 'notes' : 'folders', key.slice(2) + '.json'];
+const fileName = key => key[0] + '_' + key.slice(2) + '.json';
+const storeOf = key => (key[0] === 'n' ? 'notes' : 'folders');
 
 function cleanLock(l) {
   const bin = v => v instanceof Uint8Array;
@@ -3093,70 +3068,87 @@ function cleanLock(l) {
   return { id: 'lock', kind: 'pin', salt: l.salt, iterations: Number(l.iterations) || KDF_ITERATIONS, check: { iv: l.check.iv, data: l.check.data } };
 }
 
-// quick: only a look whether index.json changed (the minute-by-minute check); a full sync runs when it did
-async function odSync(quick) {
-  clearTimeout(odTimer);
-  if (!odConnected() || od.needsLogin) return;
-  if (odBusy) { odAgain = true; return; }
-  if (!navigator.onLine) { setOdStatus('offline'); return; }
-  odBusy = true;
-  setOdStatus('sync');
+// quick: only a listing of the folder (the minute-by-minute check); the full sync runs if anything changed
+async function cloudSync(quick) {
+  clearTimeout(syncTimer);
+  syncTimer = null;
+  if (!cloudConnected() || cloud.needsLogin) return;
+  if (syncBusy) { syncAgain = true; return; }
+  if (!navigator.onLine) { setSyncStatus('offline'); return; }
+  syncBusy = true;
+  setSyncStatus('sync');
   try {
-    let done = false;
-    for (let i = 0; i < 4 && !done; i++) done = await odSyncOnce(quick && i === 0);   // false: another device wrote meanwhile
-    if (!done) throw odError('busy');
-    odState.last = Date.now();
-    saveOdState();
-    setOdStatus('ok');
+    await syncOnce(quick);
+    syncState.last = Date.now();
+    saveSyncState();
+    setSyncStatus('ok');
   } catch (e) {
-    if (e.code !== 'login') console.warn('OneDrive sync:', e);
-    setOdStatus(e.code === 'login' ? 'login' : !navigator.onLine || e instanceof TypeError ? 'offline' : 'error');
+    if (e.code !== 'login') console.warn('Google Drive sync:', e);
+    syncDirty = true;
+    setSyncStatus(e.code === 'login' ? 'login' : !navigator.onLine || e instanceof TypeError ? 'offline' : 'error');
   } finally {
-    odBusy = false;
-    if (odAgain) { odAgain = false; odSoon(800); }
+    syncBusy = false;
+    if (syncAgain) { syncAgain = false; syncSoon(800); }
   }
 }
 
-async function odSyncOnce(quick) {
-  await odEnsureFolders();
-  const idxInfo = await odInfo('index.json');
-  if (quick && !odDirty && idxInfo && idxInfo.eTag === odState.etag) return true;    // nothing new anywhere
-  odDirty = false;
-  const idxFile = await odFetch(idxInfo);
-  let index = { app: 'biljeske', v: 1, items: {}, lock: null };
-  if (idxFile) {
-    const d = JSON.parse(idxFile.text, backupReviver);
-    if (d?.app !== 'biljeske' || typeof d.items !== 'object') throw odError('index', 'index.json is not ours');
-    index = d;
+async function syncOnce(quick) {
+  // one file per name; if two devices created the same file at once, the newer one counts and the other goes
+  const files = new Map(), extra = [];
+  for (const f of await gdList()) {
+    const o = files.get(f.name);
+    if (!o) files.set(f.name, f);
+    else if (Number(f.version) > Number(o.version)) { extra.push(o); files.set(f.name, f); }
+    else extra.push(f);
   }
-  // no index on OneDrive (first sync, or the folder was deleted there): nothing counts as "deleted elsewhere"
-  const seen = idxFile ? odState.items : {};
+  const signature = async () => fingerprint([...files.values()].map(f => f.name + ':' + f.version).sort().join('|'));
+  if (quick && !syncDirty && (await signature()) === syncState.sig) return;     // nothing new anywhere
+  syncDirty = false;
+
+  const remote = {};
+  for (const [name, f] of files) {
+    const m = /^([nf])_(.+)\.json$/.exec(name);
+    if (!m) continue;
+    const p = f.appProperties || {};
+    remote[m[1] + ':' + m[2]] = { r: String(f.version), id: f.id, u: Number(p.u) || 0, d: Number(p.d) || 0, l: p.l === '1' };
+  }
+  // an empty folder on Drive (first sync, or the app's data was deleted there): nothing counts as "deleted elsewhere"
+  const seen = files.size ? syncState.items : {};
 
   const [notes, folders, localLockRec] = await Promise.all([getAll('notes'), getAll('folders'), getOne('meta', 'lock')]);
   const local = new Map([...notes.map(n => ['n:' + n.id, n]), ...folders.map(f => ['f:' + f.id, f])]);
 
   // PIN: locked notes can only be opened with the PIN they were locked with, so all devices need the same one
-  const remoteLock = cleanLock(index.lock);
-  const localId = lockIdOf(localLockRec), remoteId = lockIdOf(remoteLock);
+  const lockFile = files.get('lock.json');
+  const localId = lockIdOf(localLockRec);
+  let remoteLock = null, remoteId = null;
+  if (lockFile) {
+    if (lockFile.version === syncState.lockR && syncState.lockId === localId) remoteId = localId;
+    else {
+      const text = await gdDownload(lockFile.id);
+      try { remoteLock = cleanLock(JSON.parse(text, backupReviver)); } catch { /* broken file: treat as none */ }
+      remoteId = lockIdOf(remoteLock);
+    }
+  }
   const localLocked = notes.some(n => n.locked) || folders.some(f => f.locked);
-  const remoteLocked = Object.values(index.items).some(e => e.l && !e.d);
-  let adoptLock = null, indexLock = remoteLock, lockConflict = false;
+  const remoteLocked = Object.values(remote).some(e => e.l && !e.d);
+  let adoptLock = null, uploadLock = false, lockConflict = false;
   if (localId !== remoteId) {
-    if (!remoteId) indexLock = localId ? localLockRec : null;
-    else if (!localLocked) adoptLock = remoteLock;                // this device takes over the PIN from OneDrive
-    else if (!remoteLocked && localId) indexLock = localLockRec;
+    if (!remoteId) uploadLock = !!localId;
+    else if (!localLocked) adoptLock = remoteLock;                // this device takes over the PIN from Drive
+    else if (!remoteLocked && localId) uploadLock = true;
     else lockConflict = true;                                      // two different PINs: locked notes wait
   }
 
   const now = Date.now();
-  const items = { ...index.items };
   const state = {};
-  const uploads = [], downloads = [], deleteHere = [], deleteThere = [];
+  const uploads = [], downloads = [], deleteHere = [], deleteThere = [], prune = [];
   let later = false;                     // something was left for the next sync
-  for (const key of new Set([...local.keys(), ...Object.keys(index.items), ...Object.keys(seen)])) {
-    const L = local.get(key), R = index.items[key], S = seen[key];
+  for (const key of new Set([...local.keys(), ...Object.keys(remote), ...Object.keys(seen)])) {
+    const L = local.get(key), R = remote[key], S = seen[key];
+    if (R?.d && !L && now - R.d > KEEP_DELETED) { prune.push(R); continue; }     // old delete marker: remove
     if ((current && key === 'n:' + current.id) || (lockConflict && (L?.locked || R?.l))) {
-      if (S) state[key] = S;               // open in the editor / different PIN: next time
+      if (S) state[key] = S;             // open in the editor / different PIN: next time
       later = true;
       continue;
     }
@@ -3171,17 +3163,8 @@ async function odSyncOnce(quick) {
       else winner = (L.updated || 0) > (R.u || 0) ? 'here' : 'there';   // newer edit wins
     }
     if (winner === 'here') {
-      const r = newRev();
-      if (L) {
-        items[key] = { r, u: L.updated || now };
-        if (L.locked) items[key].l = 1;
-        uploads.push({ key, rec: L, r });
-        state[key] = { r, h };
-      } else if (R && !R.d) {
-        items[key] = { r, d: now };
-        deleteThere.push(key);
-        state[key] = { r, h: null };
-      }
+      if (L) uploads.push({ key, rec: L, h, id: R?.id });
+      else if (R && !R.d) deleteThere.push({ key, id: R.id });
     } else if (winner === 'there') {
       if (R && !R.d) downloads.push({ key, R });
       else {
@@ -3191,12 +3174,13 @@ async function odSyncOnce(quick) {
     }
   }
 
-  // download first (nothing changes on the device until index.json is written)
+  // download (nothing changes on the device yet)
   const got = [];
   await inParallel(downloads, async d => {
-    const f = await odRead(...fileOf(d.key));
-    if (!f) return;                                       // not there yet: try again next time
-    const item = JSON.parse(f.text, backupReviver)?.item;
+    const text = await gdDownload(d.R.id);
+    if (text == null) return;                             // gone meanwhile: next time
+    let item;
+    try { item = JSON.parse(text, backupReviver)?.item; } catch { return; }
     const rec = d.key[0] === 'n' ? cleanNote(item) : cleanFolder(item);
     if (!rec || rec.id !== d.key.slice(2)) return;
     const h = await fingerprint(rec);
@@ -3204,29 +3188,39 @@ async function odSyncOnce(quick) {
     got.push({ key: d.key, rec, r: d.R.r, h, same: !!L && (await fingerprint(L)) === h });
   });
 
-  await inParallel(uploads, u =>
-    odWrite(fileOf(u.key), JSON.stringify({ app: 'biljeske', v: 1, r: u.r, item: u.rec }, backupReplacer)));
-
-  const changed = uploads.length || deleteThere.length || adoptLock || indexLock !== remoteLock
-    || !idxFile || Object.values(items).some(e => e.d && now - e.d > OD_KEEP_DELETED);
-  if (changed) {
-    for (const [k, e] of Object.entries(items)) if (e.d && now - e.d > OD_KEEP_DELETED) delete items[k];
-    const text = JSON.stringify({ app: 'biljeske', v: 1, written: now, lock: indexLock, items }, backupReplacer);
-    const etag = await odWrite(['index.json'], text, idxFile ? idxFile.etag : null);
-    if (!etag) { odDirty = true; return false; }
-    odState.etag = etag;
-  } else {
-    odState.etag = idxFile.etag;
+  // upload what changed here, and delete markers for notes deleted here
+  const setFile = (name, f) => files.set(name, { ...(files.get(name) || { name }), id: f.id, version: f.version });
+  await inParallel(uploads, async u => {
+    const text = JSON.stringify({ app: 'biljeske', v: 1, item: u.rec }, backupReplacer);
+    const f = await gdUpload(u.id, fileName(u.key), text, { u: String(u.rec.updated || now), d: '0', l: u.rec.locked ? '1' : '0' });
+    setFile(fileName(u.key), f);
+    state[u.key] = { r: String(f.version), h: u.h };
+  });
+  await inParallel(deleteThere, async x => {
+    const f = await gdUpload(x.id, fileName(x.key), JSON.stringify({ app: 'biljeske', v: 1, deleted: now }), { u: '0', d: String(now), l: '0' });
+    setFile(fileName(x.key), f);
+    state[x.key] = { r: String(f.version), h: null };
+  });
+  if (uploadLock) {
+    const f = await gdUpload(lockFile?.id, 'lock.json', JSON.stringify(localLockRec, backupReplacer), {});
+    setFile('lock.json', f);
+    syncState.lockR = String(f.version);
+    syncState.lockId = localId;
+  } else if (lockFile) {
+    syncState.lockR = lockFile.version;
+    syncState.lockId = adoptLock ? remoteId : localId === remoteId ? localId : syncState.lockId;
   }
+  await inParallel([...prune, ...extra], async f => {
+    await gdDelete(f.id).catch(() => {});
+    for (const [name, x] of files) if (x.id === f.id) files.delete(name);
+  });
 
   // apply on this device; a note edited here since the sync started is left for the next sync
-  const fresh = new Map();
-  for (const g of got) fresh.set(g.key, g);
   const check = [...got.map(g => g.key), ...deleteHere];
   const stillSame = new Set();
   for (const key of check) {
     const before = local.get(key);
-    const now2 = await getOne(key[0] === 'n' ? 'notes' : 'folders', key.slice(2));
+    const now2 = await getOne(storeOf(key), key.slice(2));
     if (!before ? !now2 : now2 && (await fingerprint(now2)) === (await fingerprint(before))) stillSame.add(key);
   }
   let touched = false;
@@ -3236,35 +3230,32 @@ async function odSyncOnce(quick) {
       if (!stillSame.has(g.key)) continue;
       state[g.key] = { r: g.r, h: g.h };
       if (g.same) continue;                       // the same content was here already
-      t.objectStore(g.key[0] === 'n' ? 'notes' : 'folders').put(g.rec);
+      t.objectStore(storeOf(g.key)).put(g.rec);
       touched = true;
     }
     for (const key of deleteHere) {
       if (!stillSame.has(key)) continue;
-      t.objectStore(key[0] === 'n' ? 'notes' : 'folders').delete(key.slice(2));
+      t.objectStore(storeOf(key)).delete(key.slice(2));
       touched = true;
     }
     if (adoptLock) t.objectStore('meta').put(adoptLock);
     t.oncomplete = res;
     t.onerror = () => rej(t.error);
   });
+  const gotKeys = new Set(got.map(g => g.key));
   for (const key of check) if (!stillSame.has(key) && seen[key]) state[key] = seen[key];
-  for (const d of downloads) if (!fresh.has(d.key) && seen[d.key]) state[d.key] = seen[d.key];   // not downloaded: next time
-  if (later || stillSame.size < check.length || fresh.size < downloads.length) odDirty = true;
+  for (const d of downloads) if (!gotKeys.has(d.key) && seen[d.key]) state[d.key] = seen[d.key];   // not downloaded: next time
+  if (later || stillSame.size < check.length || got.length < downloads.length) syncDirty = true;
 
-  odState.items = state;
-  odState.lockConflict = lockConflict;
-  saveOdState();
-
-  // deleted files on OneDrive (index.json already says they are gone, so this may fail without harm)
-  await inParallel(deleteThere, key => odDelete(...fileOf(key)).catch(() => {}));
-
-  if (touched) await odAfterRemoteChange();
-  return true;
+  syncState.items = state;
+  syncState.lockConflict = lockConflict;
+  syncState.sig = await signature();
+  saveSyncState();
+  if (touched) await afterRemoteChange();
 }
 
 // notes whose folder was deleted on another device go back to "Bilješke"; then the screen is refreshed
-async function odAfterRemoteChange() {
+async function afterRemoteChange() {
   const ids = new Set((await getAll('folders')).map(f => f.id));
   const orphans = (await getAll('notes')).filter(n => n.folderId && !ids.has(n.folderId));
   if (orphans.length) {
@@ -3281,99 +3272,110 @@ async function odAfterRemoteChange() {
 
 /* ---- status and screens ---- */
 
-function odStatusText() {
-  if (!odClientId() || !od?.refresh) return 'nije povezano';
-  if (od.needsLogin || odStatus === 'login') return 'prijavi se ponovno';
-  if (odStatus === 'sync') return 'sinkronizira…';
-  if (odStatus === 'offline') return 'nema mreže';
-  if (odStatus === 'error') return 'greška';
-  if (!odState.last) return 'povezano';
-  const d = new Date(odState.last);
+function syncStatusText() {
+  if (!cloudConnected()) return 'nije povezano';
+  if (cloud.needsLogin || syncStatus === 'login') return 'prijavi se ponovno';
+  if (syncStatus === 'sync') return 'sinkronizira…';
+  if (syncStatus === 'offline') return 'nema mreže';
+  if (syncStatus === 'error') return 'greška';
+  if (!syncState.last) return 'povezano';
+  const d = new Date(syncState.last);
   const sameDay = d.toDateString() === new Date().toDateString();
-  return sameDay ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : formatDay(odState.last);
+  return sameDay ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : formatDay(syncState.last);
 }
 
-function setOdStatus(s) {
-  odStatus = s;
-  for (const e of document.querySelectorAll('.od-status')) e.textContent = odStatusText();
+function setSyncStatus(s) {
+  syncStatus = s;
+  for (const e of document.querySelectorAll('.sync-status')) {
+    e.textContent = syncStatusText();
+    e.classList.toggle('warn', s === 'login' || s === 'error');
+  }
 }
 
-function openOneDriveSheet() {
+function openCloudSheet() {
   showSheet(sh => {
-    const box = el('div', 'pw-form od-sheet');
-    const head = el('h3', 'od-head');
+    const box = el('div', 'pw-form cloud-sheet');
+    const head = el('h3', 'cloud-head');
     head.innerHTML = icon('cloud');
-    head.append('OneDrive');
+    head.append('Google Drive');
     box.append(head);
-    const actions = el('div', 'actions');
 
-    if (!odClientId()) {
-      // the app registration is made once (README); its ID can be pasted here until it is built into the app
-      box.append(el('p', null, 'Za povezivanje treba ID aplikacije (Application / client ID) iz Microsoft Entra. Upute su u README-u na GitHubu.'));
-      const input = el('input');
-      input.placeholder = 'npr. 1a2b3c4d-…';
-      input.autocomplete = 'off';
-      input.spellcheck = false;
+    if (!gdClientId() || !gdSecret()) {
+      // the OAuth client is made once in Google Cloud (README); its ID and secret are pasted here
+      box.append(el('p', null, 'Za povezivanje trebaju ID klijenta (Client ID) i tajna klijenta (Client secret) iz Google Clouda. Upute su u README-u na GitHubu.'));
+      const id = el('input');
+      id.placeholder = 'Client ID (…apps.googleusercontent.com)';
+      id.value = gdClientId();
+      const secret = el('input');
+      secret.placeholder = 'Client secret (GOCSPX-…)';
+      secret.value = gdSecret();
+      for (const i of [id, secret]) { i.autocomplete = 'off'; i.spellcheck = false; i.autocapitalize = 'off'; }
       const err = el('p', 'error');
-      const ok = el('button', null, 'Spremi ID');
+      const ok = el('button', null, 'Spremi');
       ok.type = 'button';
       ok.onclick = async () => {
-        const v = input.value.trim();
-        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v)) { err.textContent = 'To ne izgleda kao ID aplikacije.'; return; }
-        savePref('odClientId', v);
+        const v = id.value.trim(), s = secret.value.trim();
+        if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(v)) { err.textContent = 'Client ID završava s .apps.googleusercontent.com'; return; }
+        if (s.length < 10) { err.textContent = 'Upiši i Client secret.'; return; }
+        savePref('gdClientId', v);
+        savePref('gdSecret', s);
         await closeSheet();
-        openOneDriveSheet();
+        openCloudSheet();
       };
+      const actions = el('div', 'actions');
       actions.append(ok);
-      box.append(input, err, actions);
-    } else if (!od?.refresh) {
-      box.append(el('p', null, 'Bilješke i mape spremaju se u tvoj OneDrive (mapa Apps/Bilješke) i ostaju iste na mobitelu i laptopu. ' +
-        'Zaključane bilješke ostaju šifrirane i na OneDriveu.'));
-      const go = el('button', 'wide-btn', 'Poveži OneDrive');
+      box.append(id, secret, err, actions);
+    } else if (!cloud?.refresh) {
+      box.append(el('p', null, 'Bilješke i mape spremaju se u skriveni dio tvog Google Drivea koji vidi samo ova aplikacija, ' +
+        'i ostaju iste na mobitelu i laptopu. Zaključane bilješke ostaju šifrirane i na Driveu.'));
+      const go = el('button', 'wide-btn', 'Poveži Google Drive');
       go.type = 'button';
-      go.onclick = () => odLogin(false);
+      go.onclick = () => cloudLogin();
       box.append(go);
     } else {
-      const info = el('div', 'od-info');
-      const who = el('div', 'od-line');
-      who.append(el('span', null, 'Račun'), el('b', null, od.user || 'Microsoft račun'));
-      const st = el('div', 'od-line');
-      st.append(el('span', null, 'Zadnja sinkronizacija'), el('b', 'od-status', odStatusText()));
+      const info = el('div', 'cloud-info');
+      const who = el('div', 'cloud-line');
+      who.append(el('span', null, 'Račun'), el('b', null, cloud.user || 'Google račun'));
+      const st = el('div', 'cloud-line');
+      st.append(el('span', null, 'Zadnja sinkronizacija'), el('b', 'sync-status', syncStatusText()));
       info.append(who, st);
       box.append(info);
-      if (od.needsLogin) {
-        box.append(el('p', null, 'Prijava je istekla. Prijavi se ponovno da se bilješke nastave sinkronizirati.'));
+      if (cloud.needsLogin) {
+        box.append(el('p', null, 'Prijava je istekla ili je opozvana. Prijavi se ponovno da se bilješke nastave sinkronizirati.'));
         const go = el('button', 'wide-btn', 'Prijavi se ponovno');
         go.type = 'button';
-        go.onclick = () => odLogin(false);
+        go.onclick = () => cloudLogin();
         box.append(go);
       }
-      if (odState.lockConflict)
-        box.append(el('p', 'od-warn', 'Na OneDriveu su bilješke zaključane drugim PIN-om. Zaključane bilješke se ne sinkroniziraju dok PIN nije isti na svim uređajima.'));
+      if (syncState.lockConflict)
+        box.append(el('p', 'cloud-warn', 'Na Driveu su bilješke zaključane drugim PIN-om. Zaključane bilješke se ne sinkroniziraju dok PIN nije isti na svim uređajima.'));
     }
     sh.append(box);
-    if (od?.refresh && odClientId()) {
+    if (cloud?.refresh) {
       const items = [];
-      if (!od.needsLogin) items.push({ icon: 'sync', label: 'Sinkroniziraj sada', onClick: async () => { await closeSheet(); await odSync(); toast(odStatus === 'ok' ? 'Sinkronizirano' : 'OneDrive: ' + odStatusText()); } });
-      items.push({ icon: 'close', label: 'Odspoji OneDrive', danger: true, onClick: odDisconnect });
+      if (!cloud.needsLogin) items.push({ icon: 'sync', label: 'Sinkroniziraj sada', onClick: async () => { await closeSheet(); await cloudSync(); toast(syncStatus === 'ok' ? 'Sinkronizirano' : 'Google Drive: ' + syncStatusText()); } });
+      items.push({ icon: 'close', label: 'Odspoji Google Drive', danger: true, onClick: cloudDisconnect });
       sh.append(menuList(items));
     }
   });
 }
 
-async function odDisconnect() {
+async function cloudDisconnect() {
   const ok = await confirmSheet({
-    title: 'Odspojiti OneDrive?',
-    text: 'Bilješke ostaju na ovom uređaju i na OneDriveu, ali se više neće sinkronizirati. Možeš ga ponovno povezati kad god želiš.',
+    title: 'Odspojiti Google Drive?',
+    text: 'Bilješke ostaju na ovom uređaju i na Driveu, ali se više neće sinkronizirati. Možeš ga ponovno povezati kad god želiš.',
     confirmLabel: 'Odspoji',
     danger: true,
   });
   if (!ok) return;
-  od = null;
-  odState = newSyncState();
-  for (const k of ['od', 'odSync', 'odRenewAt']) try { localStorage.removeItem(k); } catch { /* ignore */ }
-  setOdStatus('');
-  toast('OneDrive je odspojen');
+  const token = cloud?.refresh;
+  cloud = null;
+  syncState = newSyncState();
+  for (const k of ['cloud', 'cloudSync']) try { localStorage.removeItem(k); } catch { /* ignore */ }
+  setSyncStatus('');
+  toast('Google Drive je odspojen');
+  // also withdraw the app's access at Google (only from this device's sign-in)
+  if (token) fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token }) }).catch(() => {});
 }
 
 /* ---------------- Events ---------------- */
@@ -3507,11 +3509,11 @@ document.addEventListener('visibilitychange', async () => {
   if (document.visibilityState === 'hidden') {
     hiddenAt = Date.now();
     await flushSave();
-    if (odTimer) odSync();              // changes waiting for OneDrive go now
+    if (syncTimer) cloudSync();         // changes waiting for Google Drive go now
     return;
   }
   // back in the app: look for changes from other devices
-  if (odConnected() && !odMaybeRenew(false) && Date.now() - odState.last > 20000) odSync(true);
+  if (cloudConnected() && Date.now() - syncState.last > 20000) cloudSync(true);
   if (Date.now() - hiddenAt <= LOCK_AFTER_MS) return;
   if (view === 'editor' && currentKey) await back();
   if (openFolderId) {
@@ -3582,17 +3584,18 @@ async function migrateFolders() {
   // ask the browser not to auto-delete our data when storage is low
   navigator.storage?.persist?.().catch(() => {});
   await migrateFolders();
-  await odHandleRedirect();            // coming back from the Microsoft sign-in page
+  await cloudHandleRedirect();         // coming back from the Google sign-in page
   history.replaceState({ depth: 0 }, '');
   show('home');
   await render();
   await receiveShared();
-  // OneDrive: renew the sign-in if it runs out soon, otherwise sync now and then every minute while open
-  if (odConnected() && !odMaybeRenew(true)) {
-    if (od.needsLogin) setOdStatus('login'); else odSync();
+  // Google Drive: sync now and then every minute while the app is open
+  if (cloudConnected()) {
+    if (cloud.needsLogin) { setSyncStatus('login'); toast('Google Drive: prijavi se ponovno (☰ → Google Drive)'); }
+    else cloudSync();
   }
-  setInterval(() => { if (document.visibilityState === 'visible') odSync(true); }, OD_POLL);
-  window.addEventListener('online', () => odSync());
+  setInterval(() => { if (document.visibilityState === 'visible') cloudSync(true); }, CLOUD_POLL);
+  window.addEventListener('online', () => cloudSync());
   try {
     if (sessionStorage.getItem('justUpdated')) {
       sessionStorage.removeItem('justUpdated');
